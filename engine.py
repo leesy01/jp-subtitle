@@ -1,0 +1,432 @@
+"""자막 메이커 엔진 — 링크 → 영상·소리 받기 → 일본어 받아쓰기 → 한국어 번역 → .srt
+
+GUI 없이도 쓸 수 있게 진행 상황은 progress(단계, 0~1, 설명) 콜백으로만 알린다.
+"""
+import glob
+import json
+import os
+import re
+import site
+import subprocess
+import threading
+import time
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass, field
+
+os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
+
+
+def _add_cuda_dlls():
+    """pip 로 받은 엔비디아 라이브러리(cuBLAS·cuDNN) 폴더를 DLL 검색 경로에 넣는다."""
+    for sp in site.getsitepackages() + [site.getusersitepackages()]:
+        for b in glob.glob(os.path.join(sp, "nvidia", "*", "bin")):
+            try:
+                os.add_dll_directory(b)
+            except OSError:
+                pass
+            os.environ["PATH"] = b + os.pathsep + os.environ.get("PATH", "")
+
+
+_add_cuda_dlls()
+
+import numpy as np  # noqa: E402
+import imageio_ffmpeg  # noqa: E402
+
+FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
+MODEL_NAME = "large-v3-turbo"     # 6분 영상 12초 (30배속), large-v3 와 정확도 비슷
+SAMPLE_RATE = 16000
+CREATE_NO_WINDOW = 0x08000000
+
+
+class Cancelled(Exception):
+    pass
+
+
+@dataclass
+class Line:
+    start: float
+    end: float
+    ja: str
+    ko: str = ""
+
+
+@dataclass
+class Job:
+    url: str
+    out_dir: str
+    title: str = ""
+    video_id: str = ""
+    duration: float = 0.0
+    video_path: str = ""
+    srt_path: str = ""
+    lines: list = field(default_factory=list)
+    translated: bool = False
+    created: float = field(default_factory=time.time)
+
+
+# ---------------------------------------------------------------- 다운로드
+def safe_name(s, limit=80):
+    s = re.sub(r'[\\/:*?"<>|\r\n\t]', " ", s).strip().rstrip(".")
+    s = re.sub(r"\s+", " ", s)
+    return s[:limit].rstrip() or "video"
+
+
+def _deno_path():
+    """유튜브는 받을 때 자바스크립트 실행기가 필요하다 (없으면 403). pip 의 deno 패키지를 쓴다."""
+    try:
+        import deno
+        return deno.find_deno_bin()
+    except Exception:
+        return None
+
+
+def ydl_opts(**extra):
+    o = {"quiet": True, "no_warnings": True, "noplaylist": True, "noprogress": True,
+         "ffmpeg_location": FFMPEG}
+    d = _deno_path()
+    if d:
+        o["js_runtimes"] = {"deno": {"path": d}}
+    o.update(extra)
+    return o
+
+
+def probe(url):
+    """영상 정보만 (제목·길이·id). 받기 전에 확인용."""
+    import yt_dlp
+    with yt_dlp.YoutubeDL(ydl_opts()) as y:
+        info = y.extract_info(url, download=False)
+    if info.get("live_status") == "is_live":
+        raise RuntimeError("라이브 방송은 아직 끝나지 않아서 자막을 만들 수 없어요.")
+    return info
+
+
+def _ydl_hook(progress, stage, cancel):
+    def hook(d):
+        if cancel and cancel.is_set():
+            raise Cancelled()
+        if d.get("status") == "downloading":
+            total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+            if total and progress:
+                progress(stage, min(1.0, d.get("downloaded_bytes", 0) / total), "")
+    return hook
+
+
+# 유튜브는 영상에 AI 더빙(영어 등) 소리를 붙여 두기도 해서, 꼭 원본(original) 소리를 고른다.
+# 일반(https) 받기는 가끔 403 으로 거부돼서, 거부되면 m3u8(HLS) 방식으로 다시 받는다 (시험: https 3/4, m3u8 4/4).
+AUDIO_FORMATS = [
+    "ba[format_note*=original][protocol=https]/ba[protocol=https]",
+    "ba[format_note*=original][protocol^=m3u8]/ba[protocol^=m3u8]",
+    "ba/b",
+]
+VIDEO_FORMATS = [
+    "bv*[height<=1080][vcodec^=avc1][protocol=https]+ba[ext=m4a][format_note*=original][protocol=https]"
+    "/bv*[height<=1080][vcodec^=avc1][protocol=https]+ba[ext=m4a][protocol=https]",
+    "bv*[height<=1080][vcodec^=avc1][protocol^=m3u8]+ba[format_note*=original][protocol^=m3u8]"
+    "/bv*[height<=1080][protocol^=m3u8]+ba[protocol^=m3u8]/b[height<=1080][protocol^=m3u8]",
+    "bv*[height<=1080]+ba[format_note*=original]/bv*[height<=1080]+ba/b[height<=1080]/b",
+]
+
+
+class _QuietLogger:
+    def debug(self, msg): pass
+    def info(self, msg): pass
+    def warning(self, msg): pass
+    def error(self, msg): pass
+
+
+def _download(url, formats, progress, stage, cancel, **extra):
+    """formats 를 차례로 시도. 거부(403)·형식 없음이면 다음 방식으로. 받은 info, 파일 경로."""
+    import yt_dlp
+    last = None
+    for i, fmt in enumerate(formats):
+        if cancel and cancel.is_set():
+            raise Cancelled()
+        opts = ydl_opts(format=fmt, logger=_QuietLogger(), concurrent_fragment_downloads=4,
+                        progress_hooks=[_ydl_hook(progress, stage, cancel)], **extra)
+        try:
+            with yt_dlp.YoutubeDL(opts) as y:
+                info = y.extract_info(url, download=True)
+                return info, y.prepare_filename(info)
+        except Cancelled:
+            raise
+        except yt_dlp.utils.DownloadError as e:
+            if isinstance(getattr(e, "exc_info", (None,))[1], Cancelled):
+                raise Cancelled()
+            last = e
+            if i < len(formats) - 1:
+                time.sleep(1.0)
+                continue
+    msg = str(last or "")
+    if "Sign in" in msg or "age" in msg.lower():
+        raise RuntimeError("로그인이 필요한 영상(연령 제한·멤버십)이라 받을 수 없어요.")
+    if "Private" in msg or "unavailable" in msg.lower():
+        raise RuntimeError("비공개이거나 볼 수 없는 영상이에요.")
+    raise RuntimeError(f"영상을 받지 못했어요. ({msg.replace('ERROR: ', '')[-120:]})")
+
+
+def download_audio(url, tmp_dir, progress=None, cancel=None):
+    """소리만 먼저 받는다 (작아서 빨리 받고 바로 받아쓰기 시작)."""
+    _info, path = _download(url, AUDIO_FORMATS, progress, "audio", cancel,
+                            outtmpl=os.path.join(tmp_dir, "audio.%(ext)s"))
+    return path
+
+
+def download_video(url, out_dir, base, progress=None, cancel=None):
+    """영상(1080p 이하 mp4)을 저장 폴더에 받는다. 받은 파일 경로."""
+    _info, path = _download(url, VIDEO_FORMATS, progress, "video", cancel,
+                            merge_output_format="mp4", outtmpl=os.path.join(out_dir, base + ".%(ext)s"))
+    root, _ = os.path.splitext(path)
+    # 받다 실패한 방식의 조각 파일 정리
+    for leftover in glob.glob(glob.escape(root) + ".f*"):
+        try:
+            os.remove(leftover)
+        except OSError:
+            pass
+    for ext in (".mp4", ".mkv", ".webm"):
+        if os.path.exists(root + ext):
+            return root + ext
+    return path
+
+
+def load_audio(path):
+    """ffmpeg 로 16kHz 모노 float32 로 바꿔 읽는다 (faster-whisper 의 av 읽기는 버전 문제로 안 씀)."""
+    raw = subprocess.run([FFMPEG, "-v", "error", "-i", path, "-ac", "1", "-ar", str(SAMPLE_RATE),
+                          "-f", "f32le", "-"], capture_output=True, check=True,
+                         creationflags=CREATE_NO_WINDOW).stdout
+    return np.frombuffer(raw, np.float32)
+
+
+# ---------------------------------------------------------------- 받아쓰기
+_model = None
+_model_lock = threading.Lock()
+
+
+def get_model():
+    global _model
+    with _model_lock:
+        if _model is None:
+            from faster_whisper import WhisperModel
+            try:
+                _model = WhisperModel(MODEL_NAME, device="cuda", compute_type="float16")
+            except Exception:
+                # 그래픽카드를 못 쓰면 CPU 로 (많이 느림)
+                _model = WhisperModel(MODEL_NAME, device="cpu", compute_type="int8")
+        return _model
+
+
+def unload_model():
+    """그래픽카드 메모리를 돌려준다 (게임과 같이 쓸 때를 위해 작업 끝나면 내림)."""
+    global _model
+    with _model_lock:
+        _model = None
+    import gc
+    gc.collect()
+
+
+def transcribe(audio, hint="", progress=None, cancel=None):
+    model = get_model()
+    duration = len(audio) / SAMPLE_RATE
+    segs, _info = model.transcribe(
+        audio, language="ja", beam_size=5, vad_filter=True,
+        condition_on_previous_text=False,       # 같은 말 반복(환각) 줄이기
+        initial_prompt=hint or None,            # 영상 제목 → 이름·한자(傷害/障害 같은 동음이의어) 힌트
+    )
+    lines = []
+    for s in segs:
+        if cancel and cancel.is_set():
+            raise Cancelled()
+        text = s.text.strip()
+        if text:
+            lines.append(Line(round(s.start, 2), round(s.end, 2), text))
+        if progress and duration:
+            progress("asr", min(1.0, s.end / duration), text)
+    return tidy_lines(lines)
+
+
+def tidy_lines(lines):
+    """같은 줄 연속 반복 제거, 너무 짧게 붙은 조각은 앞 줄에 합치기."""
+    out = []
+    for ln in lines:
+        if out and ln.ja == out[-1].ja:
+            out[-1].end = ln.end
+            continue
+        if out and (ln.end - ln.start) < 0.8 and len(ln.ja) <= 4 and ln.start - out[-1].end < 0.3:
+            out[-1].ja += " " + ln.ja
+            out[-1].end = ln.end
+            continue
+        out.append(ln)
+    # 자막이 다음 줄과 겹치지 않게, 너무 짧게 뜨지 않게
+    for a, b in zip(out, out[1:]):
+        if a.end > b.start:
+            a.end = b.start
+    for a in out:
+        if a.end - a.start < 1.0:
+            a.end = a.start + 1.0
+    for a, b in zip(out, out[1:]):
+        if a.end > b.start:
+            a.end = max(a.start + 0.3, b.start - 0.01)
+    return out
+
+
+# ---------------------------------------------------------------- 번역
+class TranslateError(Exception):
+    pass
+
+
+class DeepLTranslator:
+    """DeepL API. 줄마다 따로 번역하되 앞뒤 대사를 context 로 같이 보내 말투·주어를 맞춘다
+    (context 는 번역되지 않고 글자 수에도 안 셈)."""
+    name = "DeepL"
+    BATCH = 8
+    CONTEXT_BEFORE = 6
+    CONTEXT_AFTER = 3
+
+    def __init__(self, key):
+        self.key = key.strip()
+        host = "api-free.deepl.com" if self.key.endswith(":fx") else "api.deepl.com"
+        self.url = f"https://{host}/v2/translate"
+
+    def _post(self, texts, context):
+        data = [("text", t) for t in texts] + [
+            ("source_lang", "JA"), ("target_lang", "KO"),
+            ("split_sentences", "nonewlines"), ("preserve_formatting", "1"),
+        ]
+        if context:
+            data.append(("context", context))
+        req = urllib.request.Request(
+            self.url, data=urllib.parse.urlencode(data).encode(),
+            headers={"Authorization": f"DeepL-Auth-Key {self.key}",
+                     "Content-Type": "application/x-www-form-urlencoded"})
+        for attempt in range(4):
+            try:
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    return [t["text"] for t in json.load(r)["translations"]]
+            except urllib.error.HTTPError as e:
+                if e.code == 403:
+                    raise TranslateError("DeepL 키가 맞지 않아요. 설정에서 키를 확인해 주세요.")
+                if e.code == 456:
+                    raise TranslateError("이번 달 DeepL 무료 사용량(50만 자)을 다 썼어요.")
+                if e.code in (429, 500, 502, 503, 504) and attempt < 3:
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
+                raise TranslateError(f"DeepL 오류 ({e.code})")
+            except urllib.error.URLError:
+                if attempt < 3:
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
+                raise TranslateError("인터넷 연결을 확인해 주세요 (DeepL 에 연결 안 됨).")
+
+    def usage(self):
+        """(이번 달 쓴 글자 수, 한도)"""
+        req = urllib.request.Request(self.url.replace("/translate", "/usage"),
+                                     headers={"Authorization": f"DeepL-Auth-Key {self.key}"})
+        try:
+            with urllib.request.urlopen(req, timeout=15) as r:
+                d = json.load(r)
+            return d.get("character_count", 0), d.get("character_limit", 0)
+        except urllib.error.HTTPError as e:
+            if e.code == 403:
+                raise TranslateError("DeepL 키가 맞지 않아요.")
+            raise TranslateError(f"DeepL 오류 ({e.code})")
+
+    def translate(self, lines, progress=None, cancel=None):
+        n = len(lines)
+        for i in range(0, n, self.BATCH):
+            if cancel and cancel.is_set():
+                raise Cancelled()
+            batch = lines[i:i + self.BATCH]
+            before = [ln.ja for ln in lines[max(0, i - self.CONTEXT_BEFORE):i]]
+            after = [ln.ja for ln in lines[i + self.BATCH:i + self.BATCH + self.CONTEXT_AFTER]]
+            context = "\n".join(before + [ln.ja for ln in batch] + after)
+            out = self._post([ln.ja for ln in batch], context)
+            for ln, ko in zip(batch, out):
+                ln.ko = ko.strip()
+            if progress:
+                progress("translate", min(1.0, (i + len(batch)) / n), batch[-1].ko)
+
+
+# ---------------------------------------------------------------- 자막 파일
+def fmt_time(t):
+    ms = int(round(t * 1000))
+    h, ms = divmod(ms, 3600_000)
+    m, ms = divmod(ms, 60_000)
+    s, ms = divmod(ms, 1000)
+    return f"{h:02}:{m:02}:{s:02},{ms:03}"
+
+
+def write_srt(path, lines, mode="ko"):
+    """mode: ko = 한국어만, both = 한국어 + 아래 작게 일본어, ja = 일본어만."""
+    out = []
+    for i, ln in enumerate(lines, 1):
+        if mode == "ja" or not ln.ko:
+            text = ln.ja
+        elif mode == "both":
+            text = f"{ln.ko}\n<font size=\"14\" color=\"#bbbbbb\">{ln.ja}</font>"
+        else:
+            text = ln.ko
+        out.append(f"{i}\n{fmt_time(ln.start)} --> {fmt_time(ln.end)}\n{text}\n")
+    with open(path, "w", encoding="utf-8-sig") as f:     # BOM: 팟플레이어 한글 깨짐 방지
+        f.write("\n".join(out))
+
+
+# ---------------------------------------------------------------- 전체 흐름
+def run_job(job, translator=None, srt_mode="ko", progress=None, cancel=None, tmp_root=None):
+    """링크 하나를 끝까지 처리. 소리를 먼저 받아 받아쓰기를 시작하고, 영상은 옆에서 같이 받는다."""
+    import tempfile
+    prog = progress or (lambda *a: None)
+
+    prog("probe", 0, "영상 정보 확인 중…")
+    info = probe(job.url)
+    job.title = info.get("title") or "video"
+    job.video_id = info.get("id") or ""
+    job.duration = float(info.get("duration") or 0)
+    base = safe_name(job.title)
+    os.makedirs(job.out_dir, exist_ok=True)
+
+    # 소리를 먼저 받고 (작아서 금방), 받아쓰기하는 동안 영상을 옆에서 받는다.
+    # 유튜브는 같은 영상을 동시에 둘 받으면 거부(403)할 수 있어 받기는 한 번에 하나씩.
+    with tempfile.TemporaryDirectory(dir=tmp_root) as tmp:
+        prog("audio", 0, "소리 받는 중…")
+        apath = download_audio(job.url, tmp, prog, cancel)
+        audio = load_audio(apath)
+    if not job.duration:
+        job.duration = len(audio) / SAMPLE_RATE
+
+    vid_result = {}
+
+    def get_video():
+        try:
+            vid_result["path"] = download_video(job.url, job.out_dir, base, None, cancel)
+        except Exception as e:      # noqa: BLE001
+            vid_result["error"] = e
+
+    vt = threading.Thread(target=get_video, daemon=True)
+    vt.start()
+
+    prog("asr", 0, "받아쓰기 준비 중… (처음엔 조금 걸려요)")
+    try:
+        job.lines = transcribe(audio, hint=job.title, progress=prog, cancel=cancel)
+    finally:
+        unload_model()
+    if not job.lines:
+        raise RuntimeError("말소리를 찾지 못했어요. 음악만 있는 영상일 수 있어요.")
+
+    if translator is not None:
+        prog("translate", 0, f"{translator.name} 로 번역 중…")
+        translator.translate(job.lines, prog, cancel)
+        job.translated = True
+
+    prog("video", 0, "영상 마저 받는 중…")
+    while vt.is_alive():
+        if cancel and cancel.is_set():
+            raise Cancelled()
+        vt.join(0.2)
+    if "error" in vid_result:
+        raise vid_result["error"]
+    job.video_path = vid_result["path"]
+    job.srt_path = os.path.splitext(job.video_path)[0] + ".srt"
+    write_srt(job.srt_path, job.lines, srt_mode if job.translated else "ja")
+    prog("done", 1, "완료")
+    return job

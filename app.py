@@ -1,0 +1,600 @@
+"""자막 메이커 — 일본어 영상 링크를 붙여 넣으면 한국어 자막을 만들어 팟플레이어로 열어 준다."""
+import ctypes
+import json
+import os
+import queue
+import re
+import sys
+import threading
+import time
+import traceback
+from ctypes import wintypes as wt
+from pathlib import Path
+from tkinter import filedialog
+
+try:
+    ctypes.windll.shcore.SetProcessDpiAwareness(1)
+except Exception:
+    pass
+try:
+    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("JPSubtitle.App")
+except Exception:
+    pass
+
+import customtkinter as ctk  # noqa: E402
+
+import engine  # noqa: E402
+
+APP_NAME = "자막 메이커"
+APP_VERSION = "1.0.0"
+APP_DIR = Path(__file__).resolve().parent
+APP_ICON = APP_DIR / "icon.ico"
+DATA_DIR = Path(os.environ.get("APPDATA", str(Path.home()))) / "JPSubtitle"
+CONFIG_PATH = DATA_DIR / "config.json"
+HISTORY_PATH = DATA_DIR / "history.json"
+JOBS_DIR = DATA_DIR / "jobs"
+ERROR_LOG = DATA_DIR / "errors.txt"
+
+DEFAULT_CONFIG = {
+    "deepl_key": "",
+    "out_dir": r"D:\Videos\자막영상" if os.path.isdir("D:\\") else str(Path.home() / "Videos" / "자막영상"),
+    "srt_mode": "ko",          # ko = 한국어만, both = 한국어 + 일본어 원문
+    "auto_open": True,
+}
+
+FONT = "Malgun Gothic"
+C = {
+    "bg": "#16181d", "card": "#1f2228", "line": "#2c3038", "fg": "#e8e8e8", "sub": "#9aa0a6",
+    "accent": "#5b8def", "accent_h": "#4a7ad6", "ok": "#4caf7a", "warn": "#e0b84f", "bad": "#e05d5d",
+    "btn": "#2c3038", "btn_h": "#3a3f49",
+}
+URL_RE = re.compile(r"https?://\S+")
+
+# 단계: (이름, 전체 진행에서 차지하는 구간)
+STAGES = {
+    "probe": ("확인", 0.00, 0.03),
+    "audio": ("소리 받기", 0.03, 0.12),
+    "asr": ("받아쓰기", 0.12, 0.72),
+    "translate": ("번역", 0.72, 0.92),
+    "video": ("영상 받기", 0.92, 1.00),
+    "done": ("완료", 1.00, 1.00),
+}
+STEP_ORDER = ["audio", "asr", "translate", "video"]
+
+
+# ---------------------------------------------------------------- 저장
+def load_json(path, default):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def save_json(path, data):
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, path)
+    except Exception:
+        log_error("save_json")
+
+
+def load_config():
+    cfg = dict(DEFAULT_CONFIG)
+    data = load_json(CONFIG_PATH, {})
+    for k in DEFAULT_CONFIG:
+        if k in data:
+            cfg[k] = data[k]
+    return cfg
+
+
+def log_error(where):
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        if ERROR_LOG.exists() and ERROR_LOG.stat().st_size > 512 * 1024:
+            ERROR_LOG.unlink()
+        with open(ERROR_LOG, "a", encoding="utf-8") as f:
+            f.write(f"--- {time.strftime('%Y-%m-%d %H:%M:%S')} {where}\n{traceback.format_exc()}\n")
+    except Exception:
+        pass
+
+
+def save_lines(video_id, lines):
+    save_json(JOBS_DIR / f"{video_id}.json", [l.__dict__ for l in lines])
+
+
+def read_lines(video_id):
+    return [engine.Line(**d) for d in load_json(JOBS_DIR / f"{video_id}.json", [])]
+
+
+# ---------------------------------------------------------------- 작업 표시줄 이름·아이콘
+class _PropVariant(ctypes.Structure):
+    _fields_ = [("vt", ctypes.c_ushort), ("r1", ctypes.c_ushort), ("r2", ctypes.c_ushort), ("r3", ctypes.c_ushort),
+                ("ptr", ctypes.c_void_p), ("pad", ctypes.c_void_p)]
+
+
+class _PropKey(ctypes.Structure):
+    _fields_ = [("fmtid", ctypes.c_byte * 16), ("pid", ctypes.c_ulong)]
+
+
+def set_taskbar_identity(hwnd):
+    """작업 표시줄 버튼이 "Python" 대신 자막 메이커 이름·아이콘으로 보이게 창 속성을 붙인다."""
+    try:
+        import uuid
+        if not APP_ICON.exists():
+            return
+        cmd = f'"{Path(sys.executable).resolve()}" "{Path(__file__).resolve()}"'
+        iid = (ctypes.c_byte * 16).from_buffer_copy(uuid.UUID("886d8eeb-8cf2-4446-8d02-cdba1dbdcf99").bytes_le)
+        store = ctypes.c_void_p()
+        if ctypes.windll.shell32.SHGetPropertyStoreForWindow(wt.HWND(hwnd), ctypes.byref(iid), ctypes.byref(store)):
+            return
+        vtbl = ctypes.cast(ctypes.cast(store, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
+        set_value = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(_PropKey),
+                                       ctypes.POINTER(_PropVariant))(vtbl[6])
+        release = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(vtbl[2])
+        fmtid = uuid.UUID("9f4c2855-9f79-4b39-a8d0-e1d42de1d5f3").bytes_le
+        keep = []
+        for pid, text in ((5, "JPSubtitle.App"), (2, cmd), (3, f"{APP_ICON},0"), (4, APP_NAME)):
+            key = _PropKey((ctypes.c_byte * 16).from_buffer_copy(fmtid), pid)
+            buf = ctypes.create_unicode_buffer(text)
+            keep.append(buf)
+            set_value(store, ctypes.byref(key), ctypes.byref(_PropVariant(31, 0, 0, 0, ctypes.cast(buf, ctypes.c_void_p))))
+        release(store)
+    except Exception:
+        pass
+
+
+def _use_app_icon(win):
+    """customtkinter 가 창마다 붙이는 파란 기본 아이콘 대신 앱 아이콘 + 작업 표시줄 이름."""
+    try:
+        if APP_ICON.exists():
+            win.iconbitmap(str(APP_ICON))
+    except Exception:
+        pass
+
+    def apply(_e=None):
+        try:
+            hwnd = ctypes.windll.user32.GetParent(win.winfo_id())
+            if hwnd and getattr(win, "_identity_hwnd", None) != hwnd:
+                win._identity_hwnd = hwnd
+                set_taskbar_identity(hwnd)
+        except Exception:
+            pass
+    if not getattr(win, "_identity_bound", False):
+        win._identity_bound = True
+        win.bind("<Map>", apply, add="+")
+    apply()
+
+
+ctk.CTk._windows_set_titlebar_icon = _use_app_icon
+ctk.CTkToplevel._windows_set_titlebar_icon = _use_app_icon
+
+
+# ---------------------------------------------------------------- 꾸미기
+def fmt_dur(sec):
+    sec = int(sec or 0)
+    h, r = divmod(sec, 3600)
+    m, s = divmod(r, 60)
+    return f"{h}시간 {m}분" if h else (f"{m}분 {s}초" if m else f"{s}초")
+
+
+def elide(s, n):
+    return s if len(s) <= n else s[:n - 1] + "…"
+
+
+# ---------------------------------------------------------------- 앱
+class App:
+    def __init__(self):
+        ctk.set_appearance_mode("dark")
+        self.cfg = load_config()
+        self.history = load_json(HISTORY_PATH, [])
+        self.q = queue.Queue()
+        self.busy = False
+        self.cancel = None
+        self.started_at = 0.0
+
+        r = self.root = ctk.CTk(fg_color=C["bg"])
+        r.title(APP_NAME)
+        r.geometry("620x640")
+        r.minsize(520, 520)
+        f = lambda size, bold=False: ctk.CTkFont(FONT, size, "bold" if bold else "normal")
+        self.f = f
+
+        # 머리
+        head = ctk.CTkFrame(r, fg_color="transparent")
+        head.pack(fill="x", padx=20, pady=(18, 6))
+        ctk.CTkLabel(head, text="자막 메이커", font=f(20, True), text_color=C["fg"]).pack(side="left")
+        ctk.CTkLabel(head, text="  일본어 영상 → 한국어 자막", font=f(12), text_color=C["sub"]).pack(side="left", pady=(6, 0))
+        ctk.CTkButton(head, text="⚙ 설정", width=70, height=30, font=f(12), fg_color=C["btn"],
+                      hover_color=C["btn_h"], command=self.open_settings).pack(side="right")
+
+        # 링크 입력
+        card = ctk.CTkFrame(r, fg_color=C["card"], corner_radius=12)
+        card.pack(fill="x", padx=20, pady=6)
+        row = ctk.CTkFrame(card, fg_color="transparent")
+        row.pack(fill="x", padx=14, pady=(14, 6))
+        self.url = ctk.CTkEntry(row, height=38, font=f(13), fg_color=C["bg"], border_color=C["line"],
+                                placeholder_text="유튜브 링크를 붙여 넣으세요")
+        self.url.pack(side="left", fill="x", expand=True)
+        self.url.bind("<Return>", lambda e: self.start())
+        ctk.CTkButton(row, text="붙여넣기", width=78, height=38, font=f(12), fg_color=C["btn"],
+                      hover_color=C["btn_h"], command=self.paste).pack(side="left", padx=(8, 0))
+        self.go_btn = ctk.CTkButton(card, text="자막 만들기", height=42, font=f(14, True), fg_color=C["accent"],
+                                    hover_color=C["accent_h"], command=self.start)
+        self.go_btn.pack(fill="x", padx=14, pady=(4, 8))
+        self.key_hint = ctk.CTkLabel(card, text="", font=f(11), text_color=C["warn"], anchor="w", justify="left")
+        self.key_hint.pack(fill="x", padx=16, pady=(0, 10))
+
+        # 진행
+        self.prog_card = ctk.CTkFrame(r, fg_color=C["card"], corner_radius=12)
+        pc = self.prog_card
+        self.p_title = ctk.CTkLabel(pc, text="", font=f(13, True), text_color=C["fg"], anchor="w")
+        self.p_title.pack(fill="x", padx=16, pady=(14, 4))
+        steps = ctk.CTkFrame(pc, fg_color="transparent")
+        steps.pack(fill="x", padx=12)
+        self.step_lbl = {}
+        for k in STEP_ORDER:
+            lb = ctk.CTkLabel(steps, text=STAGES[k][0], font=f(11), text_color=C["sub"], fg_color=C["bg"],
+                              corner_radius=10, width=80, height=24)
+            lb.pack(side="left", padx=4)
+            self.step_lbl[k] = lb
+        self.bar = ctk.CTkProgressBar(pc, height=10, progress_color=C["accent"], fg_color=C["bg"])
+        self.bar.set(0)
+        self.bar.pack(fill="x", padx=16, pady=(12, 6))
+        prow = ctk.CTkFrame(pc, fg_color="transparent")
+        prow.pack(fill="x", padx=16, pady=(0, 12))
+        self.p_text = ctk.CTkLabel(prow, text="", font=f(11), text_color=C["sub"], anchor="w", justify="left",
+                                   wraplength=430)
+        self.p_text.pack(side="left", fill="x", expand=True)
+        self.cancel_btn = ctk.CTkButton(prow, text="취소", width=60, height=28, font=f(11), fg_color=C["btn"],
+                                        hover_color=C["btn_h"], command=self.do_cancel)
+        self.cancel_btn.pack(side="right")
+
+        # 최근
+        ctk.CTkLabel(r, text="최근 만든 자막", font=f(13, True), text_color=C["fg"], anchor="w").pack(
+            fill="x", padx=22, pady=(12, 2))
+        self.list = ctk.CTkScrollableFrame(r, fg_color=C["card"], corner_radius=12)
+        self.list.pack(fill="both", expand=True, padx=20, pady=(4, 18))
+
+        _use_app_icon(r)
+        self.refresh_key_hint()
+        self.refresh_list()
+        r.bind("<FocusIn>", self.on_focus, add="+")
+        r.after(100, self.poll)
+
+    # ---------- 입력
+    def paste(self):
+        try:
+            text = self.root.clipboard_get()
+        except Exception:
+            text = ""
+        m = URL_RE.search(text or "")
+        self.url.delete(0, "end")
+        if m:
+            self.url.insert(0, m.group(0))
+
+    def on_focus(self, _e=None):
+        """링크를 복사해 두고 앱을 누르면 저절로 들어가게 (칸이 비어 있을 때만)."""
+        if self.busy or self.url.get().strip():
+            return
+        try:
+            text = self.root.clipboard_get()
+        except Exception:
+            return
+        m = URL_RE.search(text or "")
+        if m and m.group(0) != getattr(self, "_last_auto", None):
+            self._last_auto = m.group(0)
+            self.url.insert(0, m.group(0))
+
+    def refresh_key_hint(self):
+        if self.cfg["deepl_key"].strip():
+            self.key_hint.configure(text="")
+            self.key_hint.pack_configure(pady=(0, 4))
+        else:
+            self.key_hint.configure(text="⚠ DeepL 키가 없어서 지금은 일본어 자막만 만들어요. ⚙ 설정에서 키를 넣으면 한국어로 번역해요.")
+            self.key_hint.pack_configure(pady=(0, 10))
+
+    def translator(self):
+        k = self.cfg["deepl_key"].strip()
+        return engine.DeepLTranslator(k) if k else None
+
+    # ---------- 작업
+    def start(self):
+        if self.busy:
+            return
+        url = self.url.get().strip()
+        if not URL_RE.match(url):
+            self.show_progress_card()
+            self.set_progress_text("링크가 아니에요. 유튜브 주소(https://…)를 붙여 넣어 주세요.", C["bad"])
+            self.p_title.configure(text="")
+            self.bar.set(0)
+            self.cancel_btn.configure(state="disabled")
+            return
+        job = engine.Job(url=url, out_dir=self.cfg["out_dir"])
+        self.run_worker(lambda cancel: self.work_new(job, cancel), "영상 정보를 확인하고 있어요…")
+
+    def run_worker(self, fn, title):
+        self.busy = True
+        self.cancel = threading.Event()
+        self.started_at = time.time()
+        self.go_btn.configure(state="disabled", text="만드는 중…")
+        self.cancel_btn.configure(state="normal")
+        self.show_progress_card()
+        self.p_title.configure(text=title)
+        self.bar.set(0)
+        self.set_steps(None)
+        self.set_progress_text("")
+        cancel = self.cancel
+
+        def run():
+            try:
+                fn(cancel)
+            except engine.Cancelled:
+                self.q.put(("error", "취소했어요."))
+            except engine.TranslateError as e:
+                self.q.put(("error", str(e)))
+            except Exception as e:      # noqa: BLE001
+                log_error("worker")
+                self.q.put(("error", str(e) or e.__class__.__name__))
+            finally:
+                self.q.put(("finished", None))
+        threading.Thread(target=run, daemon=True).start()
+
+    def work_new(self, job, cancel):
+        def prog(stage, p, msg):
+            self.q.put(("progress", (stage, p, msg, job.title)))
+        engine.run_job(job, translator=self.translator(), srt_mode=self.cfg["srt_mode"],
+                       progress=prog, cancel=cancel)
+        save_lines(job.video_id or str(int(job.created)), job.lines)
+        self.q.put(("done", job))
+
+    def work_translate(self, item, cancel):
+        lines = read_lines(item["id"])
+        if not lines:
+            raise RuntimeError("받아쓴 기록을 찾지 못했어요. 다시 만들어 주세요.")
+        tr = self.translator()
+
+        def prog(stage, p, msg):
+            self.q.put(("progress", (stage, p, msg, item["title"])))
+        tr.translate(lines, prog, cancel)
+        engine.write_srt(item["srt_path"], lines, self.cfg["srt_mode"])
+        save_lines(item["id"], lines)
+        self.q.put(("translated", item))
+
+    def do_cancel(self):
+        if self.cancel:
+            self.cancel.set()
+            self.set_progress_text("취소하는 중…")
+
+    # ---------- 진행 화면
+    def show_progress_card(self):
+        if not self.prog_card.winfo_manager():          # 링크 입력 칸 바로 아래에 한 번만
+            self.prog_card.pack(fill="x", padx=20, pady=6, after=self.go_btn.master)
+
+    def set_steps(self, current):
+        idx = STEP_ORDER.index(current) if current in STEP_ORDER else (len(STEP_ORDER) if current == "done" else -1)
+        for i, k in enumerate(STEP_ORDER):
+            lb = self.step_lbl[k]
+            if k == "translate" and not self.cfg["deepl_key"].strip() and current != "translate":
+                lb.configure(text="번역 (키 없음)", fg_color=C["bg"], text_color=C["line"], width=100)
+                continue
+            lb.configure(text=STAGES[k][0], width=80)
+            if i < idx:
+                lb.configure(fg_color="#24382c", text_color=C["ok"])
+            elif i == idx:
+                lb.configure(fg_color=C["accent"], text_color="white")
+            else:
+                lb.configure(fg_color=C["bg"], text_color=C["sub"])
+
+    def set_progress_text(self, text, color=None):
+        self.p_text.configure(text=text, text_color=color or C["sub"])
+
+    def poll(self):
+        try:
+            while True:
+                kind, data = self.q.get_nowait()
+                getattr(self, "on_" + kind)(data)
+        except queue.Empty:
+            pass
+        self.root.after(100, self.poll)
+
+    def on_progress(self, data):
+        stage, p, msg, title = data
+        if title:
+            self.p_title.configure(text=elide(title, 46))
+        _name, a, b = STAGES.get(stage, ("", 0, 0))
+        self.bar.set(a + (b - a) * p)
+        self.set_steps(stage)
+        el = int(time.time() - self.started_at)
+        if stage == "asr" and msg and p > 0:
+            self.set_progress_text(f"받아쓰기 {int(p * 100)}%  ·  {el}초\n「{elide(msg, 60)}」")
+        elif stage == "translate" and msg and p > 0:
+            self.set_progress_text(f"번역 {int(p * 100)}%  ·  {el}초\n「{elide(msg, 60)}」")
+        elif stage == "audio":
+            self.set_progress_text(f"소리 받는 중… {int(p * 100)}%  ·  {el}초")
+        elif msg:
+            self.set_progress_text(f"{msg}  ·  {el}초")
+
+    def on_done(self, job):
+        vid = job.video_id or str(int(job.created))
+        self.history = [h for h in self.history if h.get("id") != vid]
+        self.history.insert(0, {
+            "id": vid, "title": job.title, "url": job.url, "duration": job.duration,
+            "video_path": job.video_path, "srt_path": job.srt_path,
+            "translated": job.translated, "created": time.time(),
+        })
+        save_json(HISTORY_PATH, self.history[:200])
+        self.refresh_list()
+        el = int(time.time() - self.started_at)
+        self.bar.set(1)
+        self.set_steps("done")
+        what = "한국어 자막" if job.translated else "일본어 자막"
+        self.set_progress_text(f"✔ {what} 완성 ({len(job.lines)}줄, {el}초 걸림)", C["ok"])
+        self.url.delete(0, "end")
+        if self.cfg["auto_open"]:
+            self.play(job.video_path)
+
+    def on_translated(self, item):
+        item["translated"] = True
+        save_json(HISTORY_PATH, self.history)
+        self.refresh_list()
+        self.bar.set(1)
+        self.set_steps("done")
+        self.set_progress_text("✔ 한국어로 번역했어요", C["ok"])
+
+    def on_error(self, msg):
+        self.set_progress_text("✖ " + msg, C["bad"])
+
+    def on_finished(self, _):
+        self.busy = False
+        self.cancel = None
+        self.go_btn.configure(state="normal", text="자막 만들기")
+        self.cancel_btn.configure(state="disabled")
+
+    # ---------- 최근 목록
+    def refresh_list(self):
+        for w in self.list.winfo_children():
+            w.destroy()
+        f = self.f
+        items = [h for h in self.history if os.path.exists(h.get("video_path", ""))]
+        if not items:
+            ctk.CTkLabel(self.list, text="아직 만든 자막이 없어요.\n유튜브 링크를 붙여 넣고 ‘자막 만들기’를 눌러 보세요.",
+                         font=f(12), text_color=C["sub"]).pack(pady=30)
+            return
+        has_key = bool(self.cfg["deepl_key"].strip())
+        for h in items[:50]:
+            row = ctk.CTkFrame(self.list, fg_color="transparent")
+            row.pack(fill="x", padx=4, pady=4)
+            left = ctk.CTkFrame(row, fg_color="transparent")
+            left.pack(side="left", fill="x", expand=True)
+            ctk.CTkLabel(left, text=elide(h["title"], 38), font=f(12, True), text_color=C["fg"],
+                         anchor="w").pack(fill="x")
+            lang = "한국어" if h.get("translated") else "일본어만"
+            when = time.strftime("%m/%d %H:%M", time.localtime(h.get("created", 0)))
+            ctk.CTkLabel(left, text=f"{fmt_dur(h.get('duration'))}  ·  {when}  ·  {lang}", font=f(11),
+                         text_color=C["sub"] if h.get("translated") else C["warn"], anchor="w").pack(fill="x")
+            bkw = dict(height=30, font=f(11), fg_color=C["btn"], hover_color=C["btn_h"])
+            ctk.CTkButton(row, text="▶ 보기", width=64, command=lambda p=h["video_path"]: self.play(p),
+                          **bkw).pack(side="right", padx=(4, 0))
+            ctk.CTkButton(row, text="폴더", width=48, command=lambda p=h["video_path"]: self.show_in_folder(p),
+                          **bkw).pack(side="right", padx=(4, 0))
+            if not h.get("translated") and has_key:
+                ctk.CTkButton(row, text="번역", width=48, fg_color=C["accent"], hover_color=C["accent_h"],
+                              height=30, font=f(11),
+                              command=lambda it=h: self.translate_item(it)).pack(side="right", padx=(4, 0))
+            ctk.CTkFrame(self.list, fg_color=C["line"], height=1).pack(fill="x", padx=4)
+
+    def translate_item(self, item):
+        if self.busy:
+            return
+        self.run_worker(lambda cancel: self.work_translate(item, cancel), elide(item["title"], 46))
+
+    def play(self, path):
+        try:
+            os.startfile(path)      # mp4 기본 앱(팟플레이어)이 같은 이름 .srt 를 같이 연다
+        except Exception:
+            log_error("play")
+
+    def show_in_folder(self, path):
+        import subprocess
+        try:
+            subprocess.Popen(["explorer", "/select,", os.path.normpath(path)])
+        except Exception:
+            log_error("folder")
+
+    # ---------- 설정
+    def open_settings(self):
+        if getattr(self, "set_win", None) and self.set_win.winfo_exists():
+            self.set_win.focus()
+            return
+        f = self.f
+        w = self.set_win = ctk.CTkToplevel(self.root, fg_color=C["bg"])
+        w.title("설정")
+        w.geometry("520x470")
+        w.transient(self.root)
+        w.after(100, w.focus)
+
+        def section(text):
+            ctk.CTkLabel(w, text=text, font=f(13, True), text_color=C["fg"], anchor="w").pack(
+                fill="x", padx=20, pady=(16, 4))
+
+        section("DeepL 번역 키")
+        krow = ctk.CTkFrame(w, fg_color="transparent")
+        krow.pack(fill="x", padx=20)
+        key = ctk.CTkEntry(krow, height=34, font=f(12), show="•", fg_color=C["card"], border_color=C["line"],
+                           placeholder_text="DeepL API 키 (xxxxxxxx-…:fx)")
+        key.insert(0, self.cfg["deepl_key"])
+        key.pack(side="left", fill="x", expand=True)
+        key_status = ctk.CTkLabel(w, text="deepl.com → 계정 → API 키 에서 복사해 붙여 넣으세요 (무료: 한 달 50만 자)",
+                                  font=f(11), text_color=C["sub"], anchor="w")
+
+        def check_key():
+            k = key.get().strip()
+            if not k:
+                key_status.configure(text="키를 먼저 넣어 주세요.", text_color=C["warn"])
+                return
+            key_status.configure(text="확인 중…", text_color=C["sub"])
+
+            def run():
+                try:
+                    used, limit = engine.DeepLTranslator(k).usage()
+                    msg = (f"✔ 키가 맞아요. 이번 달 {used:,} / {limit:,}자 사용", C["ok"])
+                except Exception as e:      # noqa: BLE001
+                    msg = (f"✖ {e}", C["bad"])
+                w.after(0, lambda: key_status.configure(text=msg[0], text_color=msg[1]))
+            threading.Thread(target=run, daemon=True).start()
+
+        ctk.CTkButton(krow, text="확인", width=60, height=34, font=f(12), fg_color=C["btn"],
+                      hover_color=C["btn_h"], command=check_key).pack(side="left", padx=(8, 0))
+        key_status.pack(fill="x", padx=22, pady=(4, 0))
+
+        section("저장 폴더")
+        drow = ctk.CTkFrame(w, fg_color="transparent")
+        drow.pack(fill="x", padx=20)
+        dir_lbl = ctk.CTkLabel(drow, text=self.cfg["out_dir"], font=f(12), text_color=C["fg"], anchor="w")
+        dir_lbl.pack(side="left", fill="x", expand=True)
+        out_dir = {"v": self.cfg["out_dir"]}
+
+        def pick_dir():
+            d = filedialog.askdirectory(parent=w, initialdir=out_dir["v"])
+            if d:
+                out_dir["v"] = os.path.normpath(d)
+                dir_lbl.configure(text=out_dir["v"])
+        ctk.CTkButton(drow, text="바꾸기", width=60, height=30, font=f(12), fg_color=C["btn"],
+                      hover_color=C["btn_h"], command=pick_dir).pack(side="right")
+
+        section("자막 모양")
+        mode = ctk.StringVar(value=self.cfg["srt_mode"])
+        for val, text in (("ko", "한국어만"), ("both", "한국어 + 아래에 작게 일본어 원문")):
+            ctk.CTkRadioButton(w, text=text, variable=mode, value=val, font=f(12),
+                               fg_color=C["accent"]).pack(anchor="w", padx=24, pady=3)
+
+        section("기타")
+        auto = ctk.BooleanVar(value=self.cfg["auto_open"])
+        ctk.CTkCheckBox(w, text="다 만들면 바로 재생", variable=auto, font=f(12),
+                        fg_color=C["accent"]).pack(anchor="w", padx=24, pady=3)
+
+        def save():
+            self.cfg.update(deepl_key=key.get().strip(), out_dir=out_dir["v"], srt_mode=mode.get(),
+                            auto_open=bool(auto.get()))
+            save_json(CONFIG_PATH, self.cfg)
+            self.refresh_key_hint()
+            self.refresh_list()
+            w.destroy()
+
+        brow = ctk.CTkFrame(w, fg_color="transparent")
+        brow.pack(fill="x", padx=20, pady=20, side="bottom")
+        ctk.CTkButton(brow, text="저장", width=100, height=36, font=f(13, True), fg_color=C["accent"],
+                      hover_color=C["accent_h"], command=save).pack(side="right")
+        ctk.CTkButton(brow, text="닫기", width=80, height=36, font=f(12), fg_color=C["btn"],
+                      hover_color=C["btn_h"], command=w.destroy).pack(side="right", padx=8)
+
+    def run(self):
+        self.root.mainloop()
+
+
+if __name__ == "__main__":
+    App().run()
