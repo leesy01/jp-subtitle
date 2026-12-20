@@ -424,7 +424,7 @@ class WebSubServer:
             if seen:
                 self.ext_seen = (seen, time.time())         # 확장 프로그램이 지금 불러와 쓰는 버전 (확인용)
             return {"app": "jp-subtitle", "version": SERVER_VERSION, "ext": ext_hash(),
-                    "seen": getattr(self, "ext_seen", ("", 0))[0]}
+                    "seen": getattr(self, "ext_seen", ("", 0))[0], "busy": not self.is_idle()}
         if path == "/subs":
             key = query.get("key", [""])[0]
             d = self.load_subs(key)
@@ -553,12 +553,14 @@ class WebSubServer:
             def do_POST(self):
                 self._go("POST")
 
-        for i in range(20):     # 새 버전으로 다시 켤 때 이전 앱이 포트를 놓을 때까지 잠깐 기다림
+        # 새 버전으로 다시 켠 경우에만, 이전 앱이 포트를 놓을 때까지 잠깐 기다림
+        tries = 20 if os.environ.get("JPSUB_RESTART") else 1
+        for i in range(tries):
             try:
                 self.httpd = ThreadingHTTPServer(("127.0.0.1", PORT), H)
                 break
             except OSError as e:
-                if i == 19:
+                if i == tries - 1:
                     self.error = f"포트 {PORT} 를 쓸 수 없어요 ({e})"
                     return False
                 time.sleep(0.5)

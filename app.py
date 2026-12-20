@@ -432,6 +432,8 @@ class App:
         r.bind("<FocusIn>", self.on_focus, add="+")
         r.after(100, self.poll)
         r.after(5000, self.check_update)        # GitHub 에 새 버전이 있으면 받아서 다시 켬
+        if os.environ.pop("JPSUB_RESTART", "") == "min":      # 업데이트로 다시 켰는데 원래 내려 둔 창이었음
+            r.after(300, r.iconify)
 
     # ---------- 입력
     def paste(self):
@@ -1200,6 +1202,7 @@ class App:
             self.root.after(30000, self.restart_when_idle)
             return
         import subprocess
+        os.environ["JPSUB_RESTART"] = "min" if self.root.state() == "iconic" else "1"
         self.web.stop()
         exe = sys.executable
         if os.path.basename(exe).lower() == "python.exe":

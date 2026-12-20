@@ -39,10 +39,11 @@ async function claim(id, claimTabId, scr) {
     return;
   }
   const tabId = win.tabs[0].id;
-  await chrome.tabs.update(tabId, { muted: true }).catch(() => {});
+  // 탭이 "내 역할이 뭐지?" 하고 묻기 전에 먼저 적어 둔다 (빨리 뜨는 페이지면 역할 없음으로 끝나 버림)
   JOBS[id] = { url: info.url, windowId: win.id, tabs: { [tabId]: -1 }, probes: [], planned: false,
     force: info.parts || 0, plan: null, done: [], title: "" };
   await save();
+  await chrome.tabs.update(tabId, { muted: true }).catch(() => {});
   setTimeout(() => chrome.tabs.remove(claimTabId).catch(() => {}), 300);
 }
 
@@ -84,9 +85,9 @@ async function openPart(id, k) {
   const t = await chrome.tabs.create({ windowId: j.windowId, url: j.url, active: true })
     .catch((e) => { why = String(e && e.message || e); return null; });
   if (!t) return fail(id, "나눠 듣는 탭을 열지 못했어요. (" + why + ")");
-  await chrome.tabs.update(t.id, { muted: true }).catch(() => {});
-  j.tabs[t.id] = k;
+  j.tabs[t.id] = k;                             // 역할 먼저 (위 claim 과 같은 이유)
   await save();
+  await chrome.tabs.update(t.id, { muted: true }).catch(() => {});
 }
 
 // 맡은 토막을 못 들은 탭: 한 번은 새 탭으로 그 토막만 다시 (사이트가 동시 재생을 잠깐 막는 경우)
@@ -254,6 +255,7 @@ async function checkUpdate() {
   const r = await call("GET", "/ping?loaded=" + (loadedHash || ""));
   if (!r || !r.ext) return;
   if (!loadedHash || r.ext === loadedHash) return;
+  if (r.busy) return;                                 // 크롬에서 듣거나 받아쓰는 중이면 끝난 뒤에
   await load();
   if (Object.keys(JOBS).length) return;               // 나눠 듣는 중이면 끝난 뒤에
   chrome.runtime.reload();
