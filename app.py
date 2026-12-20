@@ -1180,7 +1180,7 @@ class App:
                       hover_color=C["btn_h"], command=w.destroy).pack(side="right", padx=8)
 
     # ---------- 자동 업데이트 (설치.bat 이 이 폴더를 GitHub 와 연결해 둔 경우)
-    UPDATE_EVERY = 6 * 3600 * 1000
+    UPDATE_EVERY = 2 * 60 * 1000          # 2분마다 (GitHub 에 올리면 곧 받음. 번호만 물어봐서 가벼움)
 
     def check_update(self):
         import updater

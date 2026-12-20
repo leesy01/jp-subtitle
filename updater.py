@@ -35,8 +35,16 @@ def check_and_update():
     if not git or not (HERE / ".git").exists():
         return None
     try:
-        if _git(git, "fetch", "-q", "origin", BRANCH, timeout=120)[0]:
+        # 자주 묻기 때문에 먼저 GitHub 의 최신 버전 번호만 가볍게 물어보고, 바뀌었을 때만 받는다
+        code, out = _git(git, "ls-remote", "origin", f"refs/heads/{BRANCH}", timeout=30)
+        if code or not out:
             return None                                     # 인터넷·로그인 문제 → 다음에
+        remote = out.split()[0]
+        if remote == _git(git, "rev-parse", "HEAD")[1]:
+            return None                                     # 이미 최신
+        if remote != _git(git, "rev-parse", f"origin/{BRANCH}")[1]:
+            if _git(git, "fetch", "-q", "origin", BRANCH, timeout=120)[0]:
+                return None
         head = _git(git, "rev-parse", "HEAD")[1]
         new = _git(git, "rev-parse", f"origin/{BRANCH}")[1]
         if not head or head == new:
