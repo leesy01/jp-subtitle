@@ -402,7 +402,7 @@ CLAUDE_SYSTEM = """당신은 일본어 영상의 한국어 자막 번역가입�
 - 자막답게 짧고 읽기 쉽게, 실제 한국 사람이 말하는 구어체로 씁니다. 직역투("~라고 하는 것입니다")는 피합니다.
 - 화자의 말투를 살립니다: 존댓말·반말, 격식, 감정, 말버릇. 같은 사람의 말투는 앞뒤 줄과 일관되게 유지합니다.
 - 인물·지명·작품 이름은 한국에서 통용되는 표기를 쓰고, 한 번 정한 표기는 계속 같게 씁니다.
-- 일본어 받아쓰기는 음성 인식이라 동음이의어 오류(예: 傷害/障害)나 빠진 글자가 있을 수 있습니다. 앞뒤 맥락과 영상 제목으로 원래 뜻을 짐작해 번역합니다.
+- 일본어 받아쓰기는 음성 인식이라 동음이의어 오류(예: 傷害/障害)나 빠진 글자가 있을 수 있습니다. 앞뒤 맥락으로 원래 뜻을 짐작해 번역합니다.
 - "えー", "あの" 같은 군말만 있는 줄은 "음", "저기"처럼 짧게 옮깁니다. 빈 문자열로 두지 않습니다.
 - 설명, 주석, 괄호 속 원문은 붙이지 않습니다."""
 
@@ -495,8 +495,7 @@ class ClaudeTranslator:
             end = starts[k + 1] if k + 1 < len(starts) else n
             batch = list(range(i, end))
             parts = []
-            if self.title:
-                parts.append(f"영상 제목: {self.title}")
+            # 영상 제목은 보내지 않는다 (사용자 요청: 이 컴퓨터 밖으로는 번역할 대사만)
             before = range(max(0, i - self.CONTEXT_BEFORE), i)
             if before:
                 parts.append("앞 장면 (참고용, 번역하지 마세요):\n" + "\n".join(
@@ -511,8 +510,7 @@ class ClaudeTranslator:
             missing = ids - set(got)
             if missing and len(missing) < len(ids):       # 몇 줄 빠졌으면 그 줄만 다시
                 retry = "\n".join(f"{j}. {lines[j - 1].ja}" for j in sorted(missing))
-                got.update(self._ask((f"영상 제목: {self.title}\n\n" if self.title else "") +
-                                     "번역할 줄:\n" + retry, missing))
+                got.update(self._ask("번역할 줄:\n" + retry, missing))
             elif missing:                                  # 통째로 실패했으면 한 번 더
                 got = self._ask("\n\n".join(parts), ids)
             for j in batch:
