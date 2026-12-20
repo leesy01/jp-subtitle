@@ -169,3 +169,47 @@ chrome.windows.onRemoved.addListener(async (wid) => {
     }
   }
 });
+
+// ---------- 자동 새로 고침: 자막 메이커 폴더의 확장 프로그램 파일이 바뀌면 (새 버전으로 덮어쓰면)
+// chrome://extensions 에서 ↻ 를 누르지 않아도 스스로 다시 불러온다.
+// 불러온 순간의 파일 지문을 저장해 두고, 앱이 알려 주는 지금 파일 지문과 1분마다 비교.
+const EXT_FILES = ["manifest.json", "bg.js", "content.js", "content.css", "page.js"];
+
+async function filesHash() {
+  const enc = new TextEncoder();
+  const parts = [];
+  for (const f of EXT_FILES) {
+    parts.push(enc.encode(f + "\n"));
+    parts.push(new Uint8Array(await (await fetch(chrome.runtime.getURL(f))).arrayBuffer()));
+  }
+  const all = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let o = 0;
+  for (const p of parts) { all.set(p, o); o += p.length; }
+  const h = new Uint8Array(await crypto.subtle.digest("SHA-256", all));
+  return Array.from(h, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function remember() {
+  await chrome.storage.local.set({ loadedHash: await filesHash() });
+  chrome.alarms.create("update", { periodInMinutes: 1 });
+  // 새로 고침하는 사이 앱이 열어 둔 넘겨받기 탭이 있으면 이어서 맡는다
+  const tabs = await chrome.tabs.query({ url: BASE + "/auto/*" }).catch(() => []);
+  for (const t of tabs) {
+    const id = new URL(t.url).pathname.split("/")[2];
+    if (id) claim(id, t.id);
+  }
+}
+chrome.runtime.onInstalled.addListener(remember);    // 처음 설치 · 새로 고침 · 업데이트
+chrome.runtime.onStartup.addListener(remember);      // 크롬을 켰을 때 (그때 디스크에서 새로 불러옴)
+
+async function checkUpdate() {
+  const { loadedHash } = await chrome.storage.local.get("loadedHash");
+  const r = await call("GET", "/ping?loaded=" + (loadedHash || ""));
+  if (!r || !r.ext) return;
+  if (!loadedHash || r.ext === loadedHash) return;
+  await load();
+  if (Object.keys(JOBS).length) return;               // 나눠 듣는 중이면 끝난 뒤에
+  chrome.runtime.reload();
+}
+chrome.alarms.onAlarm.addListener((a) => { if (a.name === "update") checkUpdate(); });
+chrome.alarms.get("update", (a) => { if (!a) chrome.alarms.create("update", { periodInMinutes: 1 }); });

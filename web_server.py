@@ -35,6 +35,23 @@ CLAIM_PAGE = """<!doctype html><html lang="ko"><meta charset="utf-8"><title>자�
 SERVER_VERSION = "1"
 
 
+EXT_DIR = Path(__file__).resolve().parent / "chrome-ext"
+EXT_FILES = ["manifest.json", "bg.js", "content.js", "content.css", "page.js"]
+
+
+def ext_hash():
+    """지금 폴더에 있는 크롬 확장 프로그램 파일 지문 (bg.js 의 filesHash 와 같은 방법).
+    다르면 확장 프로그램이 스스로 새로 고침한다."""
+    h = hashlib.sha256()
+    try:
+        for f in EXT_FILES:
+            h.update((f + "\n").encode("utf-8"))
+            h.update((EXT_DIR / f).read_bytes())
+    except OSError:
+        return ""
+    return h.hexdigest()
+
+
 def missing_warn(tr):
     """번역 못 한 줄이 있으면 알기 쉬운 말로 (목록의 [번역] 으로 다시 채울 수 있음)."""
     n = getattr(tr, "failed", 0)
@@ -396,7 +413,11 @@ class WebSubServer:
         if path.startswith("/auto/"):
             return self.handle_auto(method, path, query, body)
         if path == "/ping":
-            return {"app": "jp-subtitle", "version": SERVER_VERSION}
+            seen = query.get("loaded", [""])[0]
+            if seen:
+                self.ext_seen = (seen, time.time())         # 확장 프로그램이 지금 불러와 쓰는 버전 (확인용)
+            return {"app": "jp-subtitle", "version": SERVER_VERSION, "ext": ext_hash(),
+                    "seen": getattr(self, "ext_seen", ("", 0))[0]}
         if path == "/subs":
             key = query.get("key", [""])[0]
             d = self.load_subs(key)
