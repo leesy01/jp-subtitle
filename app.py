@@ -288,8 +288,13 @@ class App:
             selected_color=C["accent"], selected_hover_color=C["accent_h"],
             unselected_color=C["bg"], unselected_hover_color=C["btn_h"], fg_color=C["bg"])
         self.drive_seg.pack(side="left")
-        self.dir_lbl = ctk.CTkLabel(card, text="", font=f(11), text_color=C["sub"], anchor="w")
-        self.dir_lbl.pack(fill="x", padx=18, pady=(0, 6))
+        drow = ctk.CTkFrame(card, fg_color="transparent")
+        drow.pack(fill="x", padx=14, pady=(0, 6))
+        self.dir_lbl = ctk.CTkLabel(drow, text="", font=f(11), text_color=C["sub"], anchor="w")
+        self.dir_lbl.pack(side="left", fill="x", expand=True, padx=(4, 0))
+        sbtn = dict(height=24, font=f(11), fg_color=C["btn"], hover_color=C["btn_h"])
+        ctk.CTkButton(drow, text="열기", width=44, command=self.open_out_dir, **sbtn).pack(side="right")
+        ctk.CTkButton(drow, text="바꾸기", width=54, command=self.choose_out_dir, **sbtn).pack(side="right", padx=(0, 4))
         self.key_hint = ctk.CTkLabel(card, text="", font=f(11), text_color=C["warn"], anchor="w", justify="left")
         self.key_hint.pack(fill="x", padx=16, pady=(0, 10))
 
@@ -381,7 +386,10 @@ class App:
                 break
         else:
             self.drive_seg.set("")
-        self.dir_lbl.configure(text=f"📁 {self.cfg['out_dir']}")
+        p = self.cfg["out_dir"]
+        if len(p) > 48:                     # 긴 경로는 가운데를 줄임
+            p = p[:16] + "…" + p[-30:]
+        self.dir_lbl.configure(text=f"📁 {p}")
 
     def pick_drive(self, label):
         d = self._seg_map.get(label)
@@ -391,6 +399,22 @@ class App:
             self.cfg["out_dir"] = drive_dir(d)
             save_json(CONFIG_PATH, self.cfg)
         self.refresh_drive()
+
+    def choose_out_dir(self):
+        start = self.cfg["out_dir"] if os.path.isdir(self.cfg["out_dir"]) else os.path.dirname(self.cfg["out_dir"])
+        d = filedialog.askdirectory(parent=self.root, initialdir=start, title="자막 영상을 저장할 폴더")
+        if d:
+            self.cfg["out_dir"] = os.path.normpath(d)
+            save_json(CONFIG_PATH, self.cfg)
+            self.refresh_drive()
+
+    def open_out_dir(self):
+        import subprocess
+        try:
+            os.makedirs(self.cfg["out_dir"], exist_ok=True)
+            subprocess.Popen(["explorer", os.path.normpath(self.cfg["out_dir"])])
+        except Exception:
+            log_error("open_out_dir")
 
     def translator(self):
         k = self.cfg["deepl_key"].strip()
