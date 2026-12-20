@@ -181,9 +181,7 @@
       t.mode = "hidden";
       for (const c of Array.from(t.cues || [])) t.removeCue(c);
       for (const l of lines) {
-        const ko = l.ko || "";
-        const text = mode === "both" && ko ? `${esc(ko)}\n<c.ja>${esc(l.ja)}</c>` : esc(ko || l.ja);
-        const cue = new VTTCue(l.s, l.e, text);
+        const cue = new VTTCue(l.s, l.e, this.cueText(l, mode));
         cue.line = -2;
         t.addCue(cue);
       }
@@ -428,11 +426,59 @@
           this.fail(r.message || (r.error ? "자막 메이커 앱과 연결이 끊겼어요." : "자막을 만들지 못했어요."));
           return;
         }
+        if (r.status === "translate") {
+          // 받아쓰기가 끝났으면 바로 볼 수 있게: 번역은 앞에서부터 재생보다 훨씬 빨리 채워진다
+          const s = await api("GET", "/subs?key=" + encodeURIComponent(this.key));
+          if (s && s.status === "ready") {
+            this.mainDur = this.v.duration;
+            this.applyCues(s.lines, s.mode);
+            this.state = "ready";
+            this.render();
+            this.followTranslation();
+            return;
+          }
+        }
         const name = { queued: "차례 기다리는 중", asr: "받아쓰기", translate: "번역" }[r.status] || "처리 중";
         this.procMsg = `${name} ${r.status === "queued" ? "" : Math.round((r.progress || 0) * 100) + "%"}`;
         this.procProg = r.progress || 0;
         await new Promise((res) => setTimeout(res, 1000));
       }
+    }
+
+    // 번역이 끝날 때까지 2초마다 새로 번역된 줄을 자막에 반영 (재생 중이어도 됨)
+    async followTranslation() {
+      const sid = this.sid;
+      while (this.state === "ready" && this.sid === sid) {
+        const r = await api("GET", "/status?id=" + sid);
+        const s = await api("GET", "/subs?key=" + encodeURIComponent(this.key));
+        if (s && s.status === "ready") this.updateCues(s.lines, s.mode);
+        if (r.status === "translate") {
+          this.readyMsg = `번역 중 ${Math.round((r.progress || 0) * 100)}% — 지금 재생해도 돼요`;
+        } else {
+          const m = /번역 실패: (.*)\)$/.exec(r.message || "");
+          this.readyMsg = m ? `일본어 자막만 만들었어요 — ${m[1]}`
+            : r.status === "ready" ? "✔ 자막 준비 완료" : (r.message || "");
+          this.render();
+          return;
+        }
+        this.render();
+        await new Promise((res) => setTimeout(res, 2000));
+      }
+    }
+
+    cueText(l, mode) {
+      const ko = l.ko || "";
+      return mode === "both" && ko ? `${esc(ko)}\n<c.ja>${esc(l.ja)}</c>` : esc(ko || l.ja);
+    }
+
+    // 줄 수가 같으면 바뀐 글자만 바꿈 (보고 있는 자막이 깜빡이지 않게)
+    updateCues(lines, mode) {
+      const cues = this.track ? Array.from(this.track.cues || []) : [];
+      if (cues.length !== lines.length) return this.applyCues(lines, mode);
+      lines.forEach((l, i) => {
+        const text = this.cueText(l, mode);
+        if (cues[i].text !== text) cues[i].text = text;
+      });
     }
 
     fail(msg) {

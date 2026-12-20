@@ -89,9 +89,9 @@ class WebSubServer:
         except Exception:
             return None
 
-    def save_subs(self, sess, lines, translated):
+    def save_subs(self, sess, lines, translated, partial=False):
         data = {"key": sess.key, "title": sess.title, "url": sess.url, "duration": sess.duration,
-                "translated": translated, "created": time.time(),
+                "translated": translated, "partial": partial, "created": time.time(),
                 "lines": [{"s": l.start, "e": l.end, "ja": l.ja, "ko": l.ko} for l in lines]}
         p = key_file(self.store_dir, sess.key)
         tmp = p.with_suffix(".tmp")
@@ -163,17 +163,18 @@ class WebSubServer:
             tr = self.get_translator()
             if tr is not None:
                 tr.title = sess.title.removesuffix(" - YouTube")
+                # 받아쓴 자막을 먼저 저장 → 확장 프로그램이 바로 띄우고, 번역되는 대로 한국어로 바뀜
+                self.save_subs(sess, lines, False, partial=True)
                 sess.status, sess.progress, sess.message = "translate", 0.0, "번역 중…"
 
                 def tprog(_st, p, _m):
                     sess.progress = p
+                    self.save_subs(sess, lines, False, partial=True)
                     self.notify("web", {"title": sess.title, "stage": "translate", "p": p})
                 try:
                     tr.translate(lines, tprog, sess.cancel)
                     translated = True
-                except engine.TranslateError as e:      # 번역이 안 돼도 일본어 자막은 남긴다
-                    for l in lines:
-                        l.ko = ""
+                except engine.TranslateError as e:      # 번역이 안 돼도 받아쓴 자막(과 번역된 앞부분)은 남긴다
                     warn = str(e)
             self.save_subs(sess, lines, translated)
             sess.status, sess.progress = "ready", 1.0
@@ -197,7 +198,8 @@ class WebSubServer:
             if not d:
                 return {"status": "none"}
             mode = self.get_srt_mode()
-            return {"status": "ready", "translated": d.get("translated", False), "mode": mode,
+            return {"status": "ready", "translated": d.get("translated", False), "partial": d.get("partial", False),
+                    "mode": mode,
                     "lines": d["lines"]}
         if path == "/start" and method == "POST":
             for s in list(self.sessions.values()):          # 같은 영상 예전 세션은 정리

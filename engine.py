@@ -484,12 +484,16 @@ class ClaudeTranslator:
             return {}
         return {int(x["n"]): x["ko"].strip() for x in data.get("lines", []) if int(x["n"]) in ids}
 
+    FIRST_BATCH = 8     # 첫 묶음은 작게 → 번역 도중 바로 볼 때 첫 한국어 자막이 몇 초 만에 나옴
+
     def translate(self, lines, progress=None, cancel=None):
         n = len(lines)
-        for i in range(0, n, self.BATCH):
+        starts = [0] + list(range(self.FIRST_BATCH, n, self.BATCH)) if n > self.FIRST_BATCH else [0]
+        for k, i in enumerate(starts):
             if cancel and cancel.is_set():
                 raise Cancelled()
-            batch = list(range(i, min(n, i + self.BATCH)))
+            end = starts[k + 1] if k + 1 < len(starts) else n
+            batch = list(range(i, end))
             parts = []
             if self.title:
                 parts.append(f"영상 제목: {self.title}")
@@ -498,7 +502,7 @@ class ClaudeTranslator:
                 parts.append("앞 장면 (참고용, 번역하지 마세요):\n" + "\n".join(
                     f"{lines[j].ja}  →  {lines[j].ko}" for j in before))
             parts.append("번역할 줄:\n" + "\n".join(f"{j + 1}. {lines[j].ja}" for j in batch))
-            after = range(i + self.BATCH, min(n, i + self.BATCH + self.CONTEXT_AFTER))
+            after = range(end, min(n, end + self.CONTEXT_AFTER))
             if after:
                 parts.append("뒤 장면 (참고용, 번역하지 마세요):\n" + "\n".join(lines[j].ja for j in after))
             parts.append(f"{batch[0] + 1}번부터 {batch[-1] + 1}번까지 {len(batch)}줄을 모두 번역하세요.")
