@@ -2,7 +2,8 @@
 // 확장 프로그램 쪽에서 대신 보내 준다.
 // + 나눠 듣기: 앱이 주소만 주면 최소화된 창을 열어 영상을 여러 구간으로 나눠 동시에 듣게 한다.
 const BASE = "http://127.0.0.1:47321";
-const MAX_PARTS = 4;
+const MAX_PARTS = 6;         // 1배속이라 6토막 (2시간 → 약 20분). 탭은 1.5초 간격으로 열어 사이트 부담을 줄임
+const RETRY = 1;             // 토막 하나가 실패하면 그 토막만 새 탭으로 한 번 더
 const PART_MIN = 300;       // 구간 하나가 이보다 짧아지게는 안 나눔 (초)
 
 const call = (method, path, body) =>
@@ -52,12 +53,35 @@ async function plan(id) {
   const r = await call("POST", "/auto/plan", { id, key: best.key, duration: d, title: j.plan.title, segs });
   if (!r || !r.ok) return fail(id, null);
   j.tabs[best.tabId] = 0;                       // 처음 연 탭이 첫 구간
-  for (let k = 1; k < n; k++) {
-    const t = await chrome.tabs.create({ windowId: j.windowId, url: j.url, active: false });
-    await chrome.tabs.update(t.id, { muted: true }).catch(() => {});
-    j.tabs[t.id] = k;
-  }
   await save();
+  for (let k = 1; k < n; k++) {
+    await new Promise((r) => setTimeout(r, 1500));
+    if (!JOBS[id]) return;
+    await openPart(id, k);
+  }
+}
+
+async function openPart(id, k) {
+  const j = JOBS[id];
+  const t = await chrome.tabs.create({ windowId: j.windowId, url: j.url, active: false }).catch(() => null);
+  if (!t) return fail(id, "나눠 듣는 탭을 열지 못했어요.");
+  await chrome.tabs.update(t.id, { muted: true }).catch(() => {});
+  j.tabs[t.id] = k;
+  await save();
+}
+
+// 맡은 토막을 못 들은 탭: 한 번은 새 탭으로 그 토막만 다시 (사이트가 동시 재생을 잠깐 막는 경우)
+async function partFailed(id, tabId, msg) {
+  const j = JOBS[id];
+  const part = j.tabs[tabId];
+  j.retries = j.retries || {};
+  if (part == null || part < 0 || !j.plan || (j.retries[part] || 0) >= RETRY) return fail(id, msg);
+  j.retries[part] = (j.retries[part] || 0) + 1;
+  delete j.tabs[tabId];
+  await save();
+  chrome.tabs.remove(tabId).catch(() => {});
+  await new Promise((r) => setTimeout(r, 5000));
+  if (JOBS[id]) await openPart(id, part);
 }
 
 async function fail(id, msg) {
@@ -140,7 +164,7 @@ chrome.runtime.onMessage.addListener((m, sender, send) => {
   if (m && m.type === "autoFail" && tabId != null) {
     load().then(async () => {
       const [id] = jobOfTab(tabId);
-      if (id) await fail(id, m.msg);
+      if (id) await partFailed(id, tabId, m.msg);
       send({ ok: true });
     });
     return true;

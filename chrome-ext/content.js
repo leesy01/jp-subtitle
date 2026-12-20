@@ -6,6 +6,7 @@
   window.__jpsubLoaded = true;
 
   const RATE = 2;                 // 미리 듣기 배속 (원래 속도로 되돌려 받아쓰면 1배속과 95% 일치)
+  const AUTO_RATE = 1;            // 주소만 넣기(나눠 듣기)는 원래 속도로 — 받아쓰기가 더 정확 (대신 탭을 6개까지)
   const MIN_W = 240, MIN_H = 135; // 이보다 작은 영상(광고·미리보기)엔 안 붙임
   const MIN_DUR = 20;
   const OVERLAP = 6;              // 나눠 들을 때 다음 구간과 겹쳐 듣는 시간 (서버 OVERLAP 과 같게)
@@ -465,10 +466,11 @@
       if (peak > 0.0005) this.heard = true;
       if (this.chunkLen >= (this.sr || 48000)) this.send(); // 1초마다
       // 플레이어가 배속을 되돌리면 다시
-      if (this.v.playbackRate !== RATE && !this.rateGaveUp) {
+      const want = this.auto ? AUTO_RATE : RATE;      // 나눠 듣기는 1배속 (예전엔 여기서 2배속으로 되돌려 버렸음)
+      if (this.v.playbackRate !== want && !this.rateGaveUp) {
         this.rateFixes = (this.rateFixes || 0) + 1;
         if (this.rateFixes > 20) this.rateGaveUp = true;
-        else this.v.playbackRate = RATE;
+        else this.v.playbackRate = want;
       }
       if (this.v.duration && this.v.currentTime >= this.v.duration - 0.25) this.finish();
     }
@@ -629,7 +631,7 @@
       }
       const r = await api("POST", "/start", {
         key: role.key, title: role.title, url: location.href, duration: role.duration,
-        rate: RATE, sampleRate: this.sr || 0, auto: role.job, part: role.part,
+        rate: AUTO_RATE, sampleRate: this.sr || 0, auto: role.job, part: role.part,
       });
       if (!r || !r.id) { this.closeAudio(); this.fail("자막 메이커 앱에 연결하지 못했어요."); return; }
       this.sid = r.id;
@@ -639,7 +641,7 @@
       this.tabMute = { ok: false };       // 탭 소리는 확장 프로그램이 이미 꺼 둠 (되돌리지 않음)
       document.documentElement.dataset.jpsubListening = "1";
       v.muted = true;                     // 클릭 없이 재생하려면 영상 소리를 꺼야 함 (소리는 그래도 받아짐)
-      v.playbackRate = RATE;
+      v.playbackRate = AUTO_RATE;
       this.seekPart(true);
       v.play().catch(() => {});
       this.watchSettle();
@@ -674,7 +676,7 @@
       if (!first && this.seeks.length) return;     // 3초에 한 번까지만
       this.seeks.push(now);
       try { this.v.currentTime = this.partFrom(); } catch (e) {}
-      if (this.v.playbackRate !== RATE) this.v.playbackRate = RATE;
+      if (this.v.playbackRate !== AUTO_RATE) this.v.playbackRate = AUTO_RATE;
     }
 
     // 첫 구간이 아니면 경계보다 조금 앞에서부터 듣는다 (앞 구간과 겹쳐서 문장이 안 잘리게)

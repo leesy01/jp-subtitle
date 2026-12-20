@@ -324,8 +324,15 @@ class WebSubServer:
             a = cuts[k - 1] if k > 0 else float("-inf")
             z = cuts[k] if k < n - 1 else float("inf")
             for l in parts[k]:
-                if a - tol <= l.start < z - (tol if k < n - 1 else 0) and not (out and l.start < out[-1].end - tol):
-                    out.append(l)
+                if not (a - tol <= l.start < z - (tol if k < n - 1 else 0)):
+                    continue
+                if out and l.start < out[-1].end - tol:
+                    # 앞 구간의 긴 줄이 경계를 넘어 걸쳐 있음 → 버리지 말고 앞 줄을 여기서 끊는다
+                    # (예전엔 뒤 구간 줄을 버려서, 긴 줄 하나 때문에 뒤 구간 전체가 사라질 수 있었음)
+                    if l.start - out[-1].start < 0.5:
+                        continue                       # 사실상 같은 줄
+                    out[-1].end = round(l.start - 0.05, 2)
+                out.append(l)
         return out
 
     def process_auto(self, job):

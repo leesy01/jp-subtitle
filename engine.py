@@ -265,10 +265,39 @@ def transcribe(audio, hint="", progress=None, cancel=None):
         if text:
             start = words[0].start if words else s.start
             end = words[-1].end if words else s.end
-            lines.append(Line(round(start, 2), round(end, 2), text))
+            pause = any(b.start - a.end >= 0.8 for a, b in zip(words, words[1:]))
+            if words and (end - start > 7 or len(text) > 35 or pause):     # 긴 덩어리·중간에 쉰 줄은 나눔
+                for ws in split_words(words):
+                    t = "".join(w.word for w in ws).strip()
+                    if t:
+                        lines.append(Line(round(ws[0].start, 2), round(ws[-1].end, 2), t))
+            else:
+                lines.append(Line(round(start, 2), round(end, 2), text))
         if progress and duration:
             progress("asr", min(1.0, s.end / duration), text)
     return tidy_lines(lines)
+
+
+def split_words(words):
+    """Whisper 가 가끔 30초 구간 전체를 한 줄로 낸다 (문장 7개가 32초짜리 한 줄) →
+    단어 시간으로 문장 끝(。！？) · 0.8초 넘는 쉼 · 너무 길면 쉼표에서 나눈다."""
+    chunks, cur = [], []
+    for i, w in enumerate(words):
+        cur.append(w)
+        nxt = words[i + 1] if i + 1 < len(words) else None
+        if not nxt:
+            break
+        t = "".join(x.word for x in cur).strip()
+        last = w.word.strip()[-1:]
+        if ((last in "。！？!?♪" and w.end - cur[0].start >= 1.0 and len(t) >= 4)
+                or nxt.start - w.end >= 0.8
+                or (len(t) >= 40 and last in "、,")
+                or len(t) >= 70):
+            chunks.append(cur)
+            cur = []
+    if cur:
+        chunks.append(cur)
+    return chunks
 
 
 # Whisper 가 조용한 곳(특히 영상 끝)에서 지어내는 단골 문장
