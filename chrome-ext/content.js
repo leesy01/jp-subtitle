@@ -69,7 +69,18 @@
       this.track = null;
       this.subsOn = true;
       this.lastHover = 0;
+      this.lines = [];      // [{s, e, ko, ja}] — 자막은 영상 위에 직접 그린다 (사이트 플레이어가 기본 자막을 숨겨도 보이게)
+      this.mode = "ko";
       this.makeBar();
+      this.makeCap();
+      const kick = () => this.renderCap();
+      for (const ev of ["timeupdate", "seeked", "pause", "play", "ratechange"]) v.addEventListener(ev, kick);
+      const loop = () => {
+        if (this.v.paused || !this.v.isConnected) { this.raf = null; return; }
+        this.renderCap();
+        this.raf = requestAnimationFrame(loop);
+      };
+      v.addEventListener("play", () => { if (!this.raf) this.raf = requestAnimationFrame(loop); });
       const onMeta = () => this.loadSubs();
       v.addEventListener("loadedmetadata", onMeta);
       v.addEventListener("durationchange", onMeta);
@@ -169,29 +180,75 @@
     }
 
     applyCues(lines, mode) {
+      this.lines = lines.slice().sort((a, b) => a.s - b.s);
+      this.mode = mode;
+      this.capKey = null;
+      // 영상 자체가 전체 화면일 때만 쓰는 기본 자막 (그때는 위에 그린 자막이 안 보여서)
       const v = this.v;
-      if (!this.track) {
-        this.track = v.addTextTrack("subtitles", "한국어 (자막 메이커)", "ko");
-        // 플레이어가 다른 자막으로 바꾸며 숨겨도 다시 보이게
-        v.textTracks.addEventListener("change", () => {
-          if (this.subsOn && !this.inAd() && this.track && this.track.mode !== "showing") this.track.mode = "showing";
-        });
-      }
+      if (!this.track) this.track = v.addTextTrack("subtitles", "한국어 (자막 메이커)", "ko");
       const t = this.track;
-      t.mode = "hidden";
       for (const c of Array.from(t.cues || [])) t.removeCue(c);
-      for (const l of lines) {
+      for (const l of this.lines) {
         const cue = new VTTCue(l.s, l.e, this.cueText(l, mode));
         cue.line = -2;
         t.addCue(cue);
       }
-      t.mode = this.subsOn ? "showing" : "hidden";
+      this.renderCap();
     }
 
     toggleSubs() {
       this.subsOn = !this.subsOn;
-      if (this.track) this.track.mode = this.subsOn ? "showing" : "hidden";
+      this.renderCap();
       this.render();
+    }
+
+    // ---------- 영상 위에 그리는 자막
+    makeCap() {
+      const c = (this.cap = document.createElement("div"));
+      c.className = "jpsub-cap";
+      c.innerHTML = '<span class="jpsub-cap-box"></span>';
+      this.capBox = c.firstChild;
+      document.documentElement.appendChild(c);
+    }
+
+    lineAt(t) {
+      const L = this.lines;
+      let lo = 0, hi = L.length - 1, hit = -1;
+      while (lo <= hi) {                       // 시작 시간이 t 이하인 마지막 줄
+        const mid = (lo + hi) >> 1;
+        if (L[mid].s <= t) { hit = mid; lo = mid + 1; } else hi = mid - 1;
+      }
+      return hit >= 0 && t < L[hit].e ? L[hit] : null;
+    }
+
+    renderCap() {
+      const v = this.v, c = this.cap;
+      if (!c) return;
+      const fs = document.fullscreenElement;
+      const nativeFs = fs === v;               // 영상만 전체 화면 → 기본 자막으로
+      const on = this.state === "ready" && this.subsOn && this.lines.length && !this.inAd();
+      if (this.track) {
+        const want = on && nativeFs ? "showing" : "hidden";
+        if (this.track.mode !== want) this.track.mode = want;
+      }
+      const l = on && !nativeFs ? this.lineAt(v.currentTime) : null;
+      const host = fs && !nativeFs && fs.contains(v) ? fs : fs ? null : document.documentElement;
+      if (!l || !host) { c.style.display = "none"; this.capKey = null; return; }
+      if (c.parentNode !== host) host.appendChild(c);
+      const key = l.s + "|" + (l.ko || "") + "|" + this.mode;
+      if (key !== this.capKey) {
+        this.capKey = key;
+        const ko = l.ko || "";
+        this.capBox.innerHTML = this.mode === "both" && ko
+          ? `${esc(ko)}<span class="jpsub-cap-ja">${esc(l.ja)}</span>` : esc(ko || l.ja);
+      }
+      const r = v.getBoundingClientRect();
+      const size = Math.max(15, Math.min(44, r.height * 0.052));
+      c.style.display = "block";
+      c.style.left = r.left + r.width / 2 + "px";
+      c.style.bottom = Math.max(0, innerHeight - r.bottom) + r.height * 0.09 + "px";
+      c.style.maxWidth = r.width * 0.9 + "px";
+      c.style.fontSize = size + "px";
     }
 
     // ---------- 미리 듣기
@@ -474,11 +531,14 @@
     // 줄 수가 같으면 바뀐 글자만 바꿈 (보고 있는 자막이 깜빡이지 않게)
     updateCues(lines, mode) {
       const cues = this.track ? Array.from(this.track.cues || []) : [];
-      if (cues.length !== lines.length) return this.applyCues(lines, mode);
-      lines.forEach((l, i) => {
+      if (cues.length !== lines.length || this.lines.length !== lines.length) return this.applyCues(lines, mode);
+      const sorted = lines.slice().sort((a, b) => a.s - b.s);
+      sorted.forEach((l, i) => {
+        this.lines[i] = l;
         const text = this.cueText(l, mode);
         if (cues[i].text !== text) cues[i].text = text;
       });
+      this.renderCap();
     }
 
     fail(msg) {
@@ -489,7 +549,7 @@
     }
 
     tick() {
-      if (!this.v.isConnected) { this.bar.remove(); return false; }
+      if (!this.v.isConnected) { this.bar.remove(); this.cap.remove(); return false; }
       if (this.state === "listening") {
         if (this.reattach && (!this.curTrack || this.curTrack.readyState !== "live")) this.reattach();
         const v = this.v, d = this.mainDur || v.duration || 1;
@@ -509,10 +569,7 @@
       } else if (this.state === "processing") {
         this.ui({ text: this.procMsg, prog: this.procProg, a: { label: "취소", fn: () => this.stop() } });
       }
-      if (this.track && this.state === "ready") {   // 광고 위에는 자막을 안 띄움
-        const want = this.subsOn && !this.inAd() ? "showing" : "hidden";
-        if (this.track.mode !== want) this.track.mode = want;
-      }
+      this.renderCap();                              // 멈춰 있을 때·창 크기 바뀔 때도 자리 맞춤
       this.position();
       return true;
     }

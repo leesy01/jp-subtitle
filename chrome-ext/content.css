@@ -62,3 +62,37 @@ video::cue(.ja) {
   background: #2c3038 !important; overflow: hidden !important; flex: none !important;
 }
 .jpsub-bar .jpsub-prog > i { display: block !important; height: 100% !important; background: #5b8def !important; width: 0; }
+
+/* 영상 위에 직접 그리는 자막 */
+.jpsub-cap {
+  position: fixed !important;
+  z-index: 2147483646 !important;
+  transform: translateX(-50%) !important;
+  display: none;
+  pointer-events: none !important;
+  text-align: center !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  width: max-content !important;
+  line-height: 1.38 !important;
+  font-family: "Malgun Gothic", "맑은 고딕", sans-serif !important;
+  font-weight: 600 !important;
+  letter-spacing: normal !important;
+  text-transform: none !important;
+}
+.jpsub-cap .jpsub-cap-box {
+  display: inline-block !important;
+  background: rgba(0, 0, 0, 0.62) !important;
+  color: #fff !important;
+  padding: 0.12em 0.5em 0.16em !important;
+  border-radius: 0.25em !important;
+  white-space: pre-line !important;
+  text-shadow: 0 0 3px #000, 0 0 2px #000 !important;
+  -webkit-box-decoration-break: clone !important;
+}
+.jpsub-cap .jpsub-cap-ja {
+  display: block !important;
+  font-size: 0.68em !important;
+  font-weight: 400 !important;
+  color: #d0d0d0 !important;
+}
