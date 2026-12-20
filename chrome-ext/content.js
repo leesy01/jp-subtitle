@@ -1,0 +1,467 @@
+// 자막 메이커 — 페이지의 <video> 마다 작은 막대를 붙인다.
+// [자막 만들기] → 처음부터 소리 없이 2배속으로 "미리 듣기" → 소리를 앱으로 보냄 → 앱이 받아쓰기·번역
+// → 영상의 기본 자막 기능(TextTrack)으로 띄운다 (재생 위치에 정확히 맞고, 전체 화면에서도 보임).
+(() => {
+  if (window.__jpsubLoaded) return;
+  window.__jpsubLoaded = true;
+
+  const RATE = 2;                 // 미리 듣기 배속 (원래 속도로 되돌려 받아쓰면 1배속과 95% 일치)
+  const MIN_W = 240, MIN_H = 135; // 이보다 작은 영상(광고·미리보기)엔 안 붙임
+  const MIN_DUR = 20;
+
+  const api = (method, path, body) =>
+    new Promise((res) => {
+      try {
+        chrome.runtime.sendMessage({ type: "api", method, path, body }, (r) => {
+          if (chrome.runtime.lastError) res({ error: "ext" });
+          else res(r || { error: "noapp" });
+        });
+      } catch (e) {
+        res({ error: "ext" }); // 확장 프로그램을 새로 고쳤을 때 (페이지 새로 고침 필요)
+      }
+    });
+
+  const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  const fmtMin = (sec) => {
+    sec = Math.max(0, Math.round(sec));
+    const m = Math.floor(sec / 60), s = sec % 60;
+    return m ? `${m}분 ${s}초` : `${s}초`;
+  };
+
+  function videoKey(v) {
+    const keep = ["v", "id", "vid", "video", "ep", "episode", "no", "e"];
+    const p = new URLSearchParams(location.search);
+    const kept = keep.filter((k) => p.has(k)).map((k) => `${k}=${p.get(k)}`).join("&");
+    return `${location.hostname}${location.pathname}?${kept}|${Math.round(v.duration || 0)}`;
+  }
+
+  function toInt16Base64(chunks, total) {
+    const out = new Int16Array(total);
+    let o = 0;
+    for (const c of chunks) {
+      for (let i = 0; i < c.length; i++) {
+        const x = Math.max(-1, Math.min(1, c[i]));
+        out[o++] = x < 0 ? x * 0x8000 : x * 0x7fff;
+      }
+    }
+    const bytes = new Uint8Array(out.buffer);
+    let bin = "";
+    for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    return btoa(bin);
+  }
+
+  class Ctrl {
+    constructor(v) {
+      this.v = v;
+      this.state = "idle"; // idle | listening | processing | ready | error
+      this.key = null;
+      this.track = null;
+      this.subsOn = true;
+      this.lastHover = 0;
+      this.makeBar();
+      const onMeta = () => this.loadSubs();
+      v.addEventListener("loadedmetadata", onMeta);
+      v.addEventListener("durationchange", onMeta);
+      if (v.readyState >= 1) this.loadSubs();
+    }
+
+    // ---------- 막대
+    makeBar() {
+      const b = (this.bar = document.createElement("div"));
+      b.className = "jpsub-bar";
+      b.innerHTML = '<span class="jpsub-logo">자</span><span class="jpsub-text"></span>' +
+        '<span class="jpsub-prog"><i></i></span><button class="jpsub-a"></button><button class="jpsub-b"></button>';
+      this.tText = b.querySelector(".jpsub-text");
+      this.tProg = b.querySelector(".jpsub-prog");
+      this.tBar = b.querySelector(".jpsub-prog > i");
+      this.bA = b.querySelector(".jpsub-a");
+      this.bB = b.querySelector(".jpsub-b");
+      for (const ev of ["click", "mousedown", "mouseup", "pointerdown", "pointerup", "dblclick"])
+        b.addEventListener(ev, (e) => e.stopPropagation());
+      this.bA.addEventListener("click", () => this.onA && this.onA());
+      this.bB.addEventListener("click", () => this.onB && this.onB());
+      b.addEventListener("mouseenter", () => (this.lastHover = Date.now() + 60000));
+      b.addEventListener("mouseleave", () => (this.lastHover = Date.now()));
+      document.documentElement.appendChild(b);
+      this.render();
+    }
+
+    ui({ text = "", cls = "", prog = null, a = null, b = null }) {
+      this.tText.textContent = text;
+      this.tText.className = "jpsub-text" + (cls ? " jpsub-" + cls : "");
+      this.tText.style.display = text ? "" : "none";
+      this.tProg.style.display = prog === null ? "none" : "";
+      if (prog !== null) this.tBar.style.width = Math.round(prog * 100) + "%";
+      for (const [btn, spec, slot] of [[this.bA, a, "onA"], [this.bB, b, "onB"]]) {
+        if (spec) {
+          btn.textContent = spec.label;
+          btn.className = spec.main ? "jpsub-main" : "";
+          btn.style.display = "";
+          this[slot] = spec.fn;
+        } else {
+          btn.style.display = "none";
+          this[slot] = null;
+        }
+      }
+    }
+
+    render() {
+      const s = this.state;
+      if (s === "idle") {
+        this.ui({ a: { label: "자막 만들기", main: true, fn: () => this.start() } });
+      } else if (s === "ready") {
+        this.ui({
+          text: this.readyMsg || "",
+          cls: "ok",
+          a: { label: this.subsOn ? "자막 끄기" : "자막 켜기", fn: () => this.toggleSubs() },
+          b: { label: "다시 만들기", fn: () => this.start() },
+        });
+      } else if (s === "error") {
+        this.ui({ text: this.errMsg, cls: "bad", a: { label: "다시", fn: () => this.start() } });
+      }
+      // listening / processing 은 tick 에서 그림
+    }
+
+    position() {
+      const v = this.v, b = this.bar;
+      const fs = document.fullscreenElement;
+      // 전체 화면이면 그 안으로 옮겨야 보인다 (영상 자체가 전체 화면이면 막대는 숨김 — 자막은 보임)
+      const host = fs && fs !== v && fs.contains(v) ? fs : fs ? null : document.documentElement;
+      if (host && b.parentNode !== host) host.appendChild(b);
+      const r = v.getBoundingClientRect();
+      const visible = host && r.width >= MIN_W && r.height >= MIN_H && (v.duration || 0) >= MIN_DUR &&
+        r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth;
+      const busy = this.state === "listening" || this.state === "processing" || this.state === "error";
+      const hover = Date.now() - this.lastHover < 2500;
+      const show = visible && (busy || hover || (this.state === "ready" && this.v.paused));
+      b.classList.toggle("jpsub-show", !!show);
+      if (show) {
+        b.style.left = Math.max(4, r.left + 10) + "px";
+        b.style.top = Math.max(4, r.top + 10) + "px";
+      }
+    }
+
+    // ---------- 저장된 자막
+    async loadSubs() {
+      if (!(this.v.duration >= MIN_DUR) || this.state === "listening" || this.state === "processing") return;
+      const key = videoKey(this.v);
+      if (key === this.key && this.state === "ready") return;
+      this.key = key;
+      const r = await api("GET", "/subs?key=" + encodeURIComponent(key));
+      if (r && r.status === "ready") {
+        this.mainDur = this.v.duration;
+        this.applyCues(r.lines, r.mode);
+        this.state = "ready";
+        this.readyMsg = r.translated ? "" : "일본어 자막";
+        this.render();
+      }
+    }
+
+    applyCues(lines, mode) {
+      const v = this.v;
+      if (!this.track) {
+        this.track = v.addTextTrack("subtitles", "한국어 (자막 메이커)", "ko");
+        // 플레이어가 다른 자막으로 바꾸며 숨겨도 다시 보이게
+        v.textTracks.addEventListener("change", () => {
+          if (this.subsOn && !this.inAd() && this.track && this.track.mode !== "showing") this.track.mode = "showing";
+        });
+      }
+      const t = this.track;
+      t.mode = "hidden";
+      for (const c of Array.from(t.cues || [])) t.removeCue(c);
+      for (const l of lines) {
+        const ko = l.ko || "";
+        const text = mode === "both" && ko ? `${esc(ko)}\n<c.ja>${esc(l.ja)}</c>` : esc(ko || l.ja);
+        const cue = new VTTCue(l.s, l.e, text);
+        cue.line = -2;
+        t.addCue(cue);
+      }
+      t.mode = this.subsOn ? "showing" : "hidden";
+    }
+
+    toggleSubs() {
+      this.subsOn = !this.subsOn;
+      if (this.track) this.track.mode = this.subsOn ? "showing" : "hidden";
+      this.render();
+    }
+
+    // ---------- 미리 듣기
+    async start() {
+      const v = this.v;
+      const ping = await api("GET", "/ping");
+      if (!ping || ping.app !== "jp-subtitle") {
+        this.fail(ping && ping.error === "ext"
+          ? "확장 프로그램이 새로 설치됐어요. 페이지를 새로 고침해 주세요."
+          : "자막 메이커 앱이 꺼져 있어요. 앱을 켜고 다시 눌러 주세요.");
+        return;
+      }
+      if (!(v.duration >= MIN_DUR) || !isFinite(v.duration)) {
+        this.fail("길이를 알 수 없는 영상(라이브 방송 등)이에요.");
+        return;
+      }
+      this.saved = { muted: v.muted, rate: v.playbackRate || 1, time: v.currentTime };
+      this.key = videoKey(v);
+      this.chunks = [];
+      this.chunkLen = 0;
+      this.samples = 0;
+      this.pairs = [];
+      this.sending = false;
+      this.silentSince = null;
+      this.heard = false;
+      try {
+        await this.openAudio();
+      } catch (e) {
+        this.fail(e.message || "이 영상은 소리를 가져올 수 없어요.");
+        return;
+      }
+      const r = await api("POST", "/start", {
+        key: this.key, title: document.title || "", url: location.href,
+        duration: v.duration, rate: RATE, sampleRate: this.ctx.sampleRate,
+      });
+      if (!r || !r.id) {
+        this.closeAudio();
+        this.fail("자막 메이커 앱에 연결하지 못했어요.");
+        return;
+      }
+      this.sid = r.id;
+      this.mainDur = v.duration;
+      this.state = "listening";
+      this.startedAt = Date.now();
+      v.muted = true;
+      v.currentTime = 0;
+      v.playbackRate = RATE;
+      try {
+        await v.play();
+      } catch (e) {
+        /* 사용자가 직접 재생하면 이어짐 */
+      }
+      this.onEnded = () => { if (!this.inAd()) this.finish(); };
+      v.addEventListener("ended", this.onEnded);
+    }
+
+    // 광고: 같은 <video> 에서 다른 영상(길이가 다름)이 재생되거나 유튜브가 광고 표시를 붙임
+    inAd() {
+      const v = this.v;
+      if (v.closest && v.closest(".ad-showing, .ad-interrupting")) return true;
+      return !!this.mainDur && isFinite(v.duration) && Math.abs(v.duration - this.mainDur) > 1.5;
+    }
+
+    async openAudio() {
+      const v = this.v;
+      const cap = v.captureStream ? v.captureStream.bind(v) : null;
+      if (!cap) throw new Error("이 브라우저에서는 소리를 가져올 수 없어요.");
+      let stream;
+      try {
+        stream = cap();
+      } catch (e) {
+        throw new Error("이 영상은 다른 사이트에서 불러온 것이라 소리를 가져올 수 없어요.");
+      }
+      if (!stream.getAudioTracks().length) {
+        // 재생을 시작해야 소리 트랙이 생기는 플레이어
+        await new Promise((res) => {
+          const done = () => { stream.removeEventListener("addtrack", done); res(); };
+          stream.addEventListener("addtrack", done);
+          v.muted = true;
+          v.play().catch(() => {});
+          setTimeout(done, 4000);
+        });
+        if (!stream.getAudioTracks().length) throw new Error("이 영상에서 소리를 찾지 못했어요.");
+      }
+      const ctx = (this.ctx = new AudioContext());
+      const proc = ctx.createScriptProcessor(4096, 1, 1);
+      const mute = ctx.createGain();
+      mute.gain.value = 0; // 들은 소리는 스피커로 안 내보냄
+      proc.connect(mute);
+      mute.connect(ctx.destination);
+      proc.onaudioprocess = (e) => this.onAudio(e.inputBuffer.getChannelData(0));
+      this.proc = proc;
+      this.nodes = [proc, mute];
+      // 영상 소스가 바뀌면(광고 뒤 등) 크롬이 소리 통로를 새로 만든다 → 새 통로로 다시 연결
+      const attach = () => {
+        const tr = stream.getAudioTracks().filter((t) => t.readyState === "live").pop();
+        if (!tr || !this.ctx || tr === this.curTrack) return;
+        try { this.src && this.src.disconnect(); } catch (e) {}
+        this.curTrack = tr;
+        this.src = ctx.createMediaStreamSource(new MediaStream([tr]));
+        this.src.connect(proc);
+      };
+      this.curTrack = null;
+      this.src = null;
+      attach();
+      stream.addEventListener("addtrack", attach);
+      stream.addEventListener("removetrack", attach);
+      this.reattach = attach;
+      if (ctx.state === "suspended") await ctx.resume().catch(() => {});
+    }
+
+    closeAudio() {
+      try { for (const n of this.nodes || []) n.disconnect(); } catch (e) {}
+      try { this.src && this.src.disconnect(); } catch (e) {}
+      this.src = null;
+      this.reattach = null;
+      try { this.ctx && this.ctx.close(); } catch (e) {}
+      this.nodes = null;
+      this.ctx = null;
+    }
+
+    onAudio(data) {
+      if (this.state !== "listening" || this.v.paused || this.v.seeking) return;
+      if (this.inAd()) { this.rateFixes = 0; return; } // 광고 소리는 안 모음, 배속도 안 건드림
+      if (!this.v.muted) this.v.muted = true;            // 광고 뒤에 소리가 다시 켜졌으면 끔
+      const c = new Float32Array(data);
+      this.chunks.push(c);
+      this.chunkLen += c.length;
+      this.samples += c.length;
+      this.pairs.push([this.samples, this.v.currentTime]);
+      let peak = 0;
+      for (let i = 0; i < c.length; i += 16) peak = Math.max(peak, Math.abs(c[i]));
+      if (peak > 0.0005) this.heard = true;
+      if (this.chunkLen >= this.ctx.sampleRate) this.send(); // 1초마다
+      // 플레이어가 배속을 되돌리면 다시
+      if (this.v.playbackRate !== RATE && !this.rateGaveUp) {
+        this.rateFixes = (this.rateFixes || 0) + 1;
+        if (this.rateFixes > 20) this.rateGaveUp = true;
+        else this.v.playbackRate = RATE;
+      }
+      if (this.v.duration && this.v.currentTime >= this.v.duration - 0.25) this.finish();
+    }
+
+    async send(final = false) {
+      if (this.sending && !final) return;
+      while (this.sending) await new Promise((r) => setTimeout(r, 50));
+      if (!this.chunkLen) return;
+      this.sending = true;
+      const chunks = this.chunks, len = this.chunkLen, pairs = this.pairs;
+      this.chunks = []; this.chunkLen = 0; this.pairs = [];
+      const r = await api("POST", "/audio", { id: this.sid, pcm: toInt16Base64(chunks, len), pairs });
+      this.sending = false;
+      if (r && r.error && this.state === "listening") this.fail("자막 메이커 앱과 연결이 끊겼어요.");
+    }
+
+    restore() {
+      const v = this.v;
+      if (this.onEnded) v.removeEventListener("ended", this.onEnded);
+      v.playbackRate = this.saved ? this.saved.rate : 1;
+      v.muted = this.saved ? this.saved.muted : false;
+      v.pause();
+      try { v.currentTime = 0; } catch (e) {}
+    }
+
+    async finish() {
+      if (this.state !== "listening") return;
+      this.state = "processing";
+      this.procMsg = "자막 만드는 중…";
+      this.procProg = 0;
+      await this.send(true);
+      this.closeAudio();
+      this.restore();
+      if (!this.heard) {
+        api("POST", "/cancel", { id: this.sid });
+        this.fail("소리가 들리지 않았어요. 이 사이트는 소리를 가져올 수 없는 것 같아요.");
+        return;
+      }
+      await api("POST", "/finish", { id: this.sid });
+      this.poll();
+    }
+
+    async stop() {
+      if (this.state === "listening") {
+        this.closeAudio();
+        this.restore();
+        await api("POST", "/cancel", { id: this.sid });
+      } else if (this.state === "processing") {
+        await api("POST", "/cancel", { id: this.sid });
+      }
+      this.state = "idle";
+      this.render();
+    }
+
+    async poll() {
+      while (this.state === "processing") {
+        const r = await api("GET", "/status?id=" + this.sid);
+        if (r.status === "ready") {
+          this.state = "idle";
+          this.key = null;
+          await this.loadSubs();
+          if (this.state === "ready") {
+            const m = /번역 실패: (.*)\)$/.exec(r.message || "");
+            this.readyMsg = m ? `일본어 자막만 만들었어요 — ${m[1]}` : "✔ 자막 준비 완료 — 재생하세요";
+            this.render();
+          }
+          return;
+        }
+        if (r.status === "error" || r.status === "cancelled" || r.status === "none" || r.error) {
+          this.fail(r.message || (r.error ? "자막 메이커 앱과 연결이 끊겼어요." : "자막을 만들지 못했어요."));
+          return;
+        }
+        const name = { queued: "차례 기다리는 중", asr: "받아쓰기", translate: "번역" }[r.status] || "처리 중";
+        this.procMsg = `${name} ${r.status === "queued" ? "" : Math.round((r.progress || 0) * 100) + "%"}`;
+        this.procProg = r.progress || 0;
+        await new Promise((res) => setTimeout(res, 1000));
+      }
+    }
+
+    fail(msg) {
+      if (this.state === "listening") { this.closeAudio(); this.restore(); }
+      this.state = "error";
+      this.errMsg = msg;
+      this.render();
+    }
+
+    tick() {
+      if (!this.v.isConnected) { this.bar.remove(); return false; }
+      if (this.state === "listening") {
+        if (this.reattach && (!this.curTrack || this.curTrack.readyState !== "live")) this.reattach();
+        const v = this.v, d = this.mainDur || v.duration || 1;
+        const left = (d - v.currentTime) / (v.playbackRate || 1);
+        const hint = document.hidden ? " (탭을 띄워 두세요)" : "";
+        this.ui({
+          text: `미리 듣는 중 ${Math.round((v.currentTime / d) * 100)}% · 약 ${fmtMin(left)} 남음${hint}`,
+          prog: v.currentTime / d,
+          a: { label: "중지", fn: () => this.stop() },
+        });
+        if (this.inAd())
+          this.tText.textContent = "광고 중 — 끝나면 이어서 들어요";
+        else if (v.paused && !v.ended && Date.now() - this.startedAt > 3000)
+          this.tText.textContent = "일시정지됨 — 재생하면 이어서 들어요";
+      } else if (this.state === "processing") {
+        this.ui({ text: this.procMsg, prog: this.procProg, a: { label: "취소", fn: () => this.stop() } });
+      }
+      if (this.track && this.state === "ready") {   // 광고 위에는 자막을 안 띄움
+        const want = this.subsOn && !this.inAd() ? "showing" : "hidden";
+        if (this.track.mode !== want) this.track.mode = want;
+      }
+      this.position();
+      return true;
+    }
+  }
+
+  // ---------- 영상 찾기
+  const ctrls = new Map();
+  function scan() {
+    for (const v of document.querySelectorAll("video")) if (!ctrls.has(v)) ctrls.set(v, new Ctrl(v));
+    for (const [v, c] of ctrls) if (!c.tick()) ctrls.delete(v);
+  }
+  setInterval(scan, 250);
+  document.addEventListener("mousemove", (e) => {
+    for (const [v, c] of ctrls) {
+      const r = v.getBoundingClientRect();
+      if (e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom) {
+        c.lastHover = Math.max(c.lastHover, Date.now());
+      }
+    }
+  }, { passive: true, capture: true });
+
+  // 시험용: 주소 끝에 #jpsub-autotest 가 있으면 첫 영상에서 바로 시작
+  if (location.hash.includes("jpsub-autotest")) {
+    const t = setInterval(() => {
+      for (const [, c] of ctrls) {
+        if (c.v.duration >= MIN_DUR) {
+          clearInterval(t);
+          if (c.state !== "ready") c.start();
+          return;
+        }
+      }
+    }, 500);
+  }
+})();

@@ -218,6 +218,7 @@ def load_audio(path):
 # ---------------------------------------------------------------- 받아쓰기
 _model = None
 _model_lock = threading.Lock()
+ASR_LOCK = threading.Lock()     # 받아쓰기는 한 번에 하나 (링크 작업 · 크롬 작업이 같은 그래픽카드를 씀)
 
 
 def get_model():
@@ -259,6 +260,8 @@ def transcribe(audio, hint="", progress=None, cancel=None):
             raise Cancelled()
         text = s.text.strip()
         words = [w for w in (s.words or []) if w.word.strip()]
+        if text and _is_phantom(text, words, s, duration):
+            continue
         if text:
             start = words[0].start if words else s.start
             end = words[-1].end if words else s.end
@@ -266,6 +269,24 @@ def transcribe(audio, hint="", progress=None, cancel=None):
         if progress and duration:
             progress("asr", min(1.0, s.end / duration), text)
     return tidy_lines(lines)
+
+
+# Whisper 가 조용한 곳(특히 영상 끝)에서 지어내는 단골 문장
+PHANTOMS = ("ご視聴ありがとうございました", "ご視聴ありがとうございます", "チャンネル登録", "高評価",
+            "お疲れ様でした", "最後までご覧いただき", "おやすみなさい")
+
+
+def _is_phantom(text, words, seg, duration):
+    """단골 가짜 문장인데 영상 맨 끝 1.5초 안이거나 확신도가 낮으면 지어낸 것으로 본다.
+    (진짜로 그렇게 말하는 영상도 있으니 문장만 보고 지우진 않는다)"""
+    t = text.replace(" ", "").replace("。", "").replace("！", "").replace("!", "")
+    if not any(p in t for p in PHANTOMS) or len(t) > 30:
+        return False
+    start = words[0].start if words else seg.start
+    if duration and start >= duration - 1.5:
+        return True
+    probs = [w.probability for w in words]
+    return bool(probs) and sum(probs) / len(probs) < 0.5
 
 
 LINGER = 0.6        # 말이 끝난 뒤 자막을 더 보여 주는 시간 (읽을 틈)
@@ -429,10 +450,11 @@ def run_job(job, translator=None, srt_mode="ko", progress=None, cancel=None, tmp
     vt.start()
 
     prog("asr", 0, "받아쓰기 준비 중… (처음엔 조금 걸려요)")
-    try:
-        job.lines = transcribe(audio, hint=job.title, progress=prog, cancel=cancel)
-    finally:
-        unload_model()
+    with ASR_LOCK:
+        try:
+            job.lines = transcribe(audio, hint=job.title, progress=prog, cancel=cancel)
+        finally:
+            unload_model()
     if not job.lines:
         raise RuntimeError("말소리를 찾지 못했어요. 음악만 있는 영상일 수 있어요.")
 

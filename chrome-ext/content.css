@@ -1,0 +1,64 @@
+/* 영상 자막 (브라우저 기본 자막 기능 → 전체 화면에서도 보임) */
+video::cue {
+  background: rgba(0, 0, 0, 0.62);
+  color: #ffffff;
+  font-family: "Malgun Gothic", "맑은 고딕", sans-serif;
+  font-size: max(18px, 3.2vh);
+  line-height: 1.35;
+  text-shadow: 0 0 3px #000;
+}
+video::cue(.ja) {
+  color: #d6d6d6;
+  font-size: max(13px, 2.2vh);
+}
+
+/* 영상 위 작은 막대 */
+.jpsub-bar {
+  position: fixed !important;
+  z-index: 2147483647 !important;
+  display: none;
+  align-items: center !important;
+  gap: 6px !important;
+  padding: 5px 6px 5px 10px !important;
+  margin: 0 !important;
+  background: rgba(22, 24, 29, 0.92) !important;
+  border: 1px solid #3a3f49 !important;
+  border-radius: 10px !important;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.4) !important;
+  font: 13px/1.3 "Malgun Gothic", "맑은 고딕", sans-serif !important;
+  color: #e8e8e8 !important;
+  pointer-events: auto !important;
+  user-select: none !important;
+  max-width: 460px !important;
+  box-sizing: border-box !important;
+  letter-spacing: normal !important;
+  text-transform: none !important;
+}
+.jpsub-bar.jpsub-show { display: flex !important; }
+.jpsub-bar .jpsub-logo {
+  width: 18px !important; height: 18px !important; border-radius: 5px !important;
+  background: #5b8def !important; color: #fff !important; font-weight: bold !important;
+  font-size: 11px !important; display: inline-flex !important; align-items: center !important;
+  justify-content: center !important; flex: none !important;
+}
+.jpsub-bar .jpsub-text { white-space: nowrap !important; overflow: hidden !important; text-overflow: ellipsis !important; }
+.jpsub-bar .jpsub-text.jpsub-bad { color: #f08a8a !important; }
+.jpsub-bar .jpsub-text.jpsub-ok { color: #7fd19b !important; }
+.jpsub-bar button {
+  all: unset !important;
+  cursor: pointer !important;
+  padding: 4px 10px !important;
+  border-radius: 7px !important;
+  background: #2c3038 !important;
+  color: #e8e8e8 !important;
+  font: 12px/1.3 "Malgun Gothic", "맑은 고딕", sans-serif !important;
+  white-space: nowrap !important;
+}
+.jpsub-bar button:hover { background: #3a3f49 !important; }
+.jpsub-bar button.jpsub-main { background: #5b8def !important; color: #fff !important; font-weight: bold !important; }
+.jpsub-bar button.jpsub-main:hover { background: #4a7ad6 !important; }
+.jpsub-bar .jpsub-prog {
+  width: 70px !important; height: 5px !important; border-radius: 3px !important;
+  background: #2c3038 !important; overflow: hidden !important; flex: none !important;
+}
+.jpsub-bar .jpsub-prog > i { display: block !important; height: 100% !important; background: #5b8def !important; width: 0; }

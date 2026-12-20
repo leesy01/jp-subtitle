@@ -336,6 +336,14 @@ class App:
         self.refresh_key_hint()
         self.refresh_drive()
         self.refresh_list()
+
+        # 크롬 확장 프로그램 연결 창구 (127.0.0.1:47321)
+        import web_server
+        self.web = web_server.WebSubServer(
+            DATA_DIR / "web", get_translator=self.translator, get_srt_mode=lambda: self.cfg["srt_mode"],
+            notify=lambda kind, data: self.q.put((kind, data)))
+        if not self.web.start():
+            log_error("web_server: " + str(self.web.error))
         r.bind("<FocusIn>", self.on_focus, add="+")
         r.after(100, self.poll)
 
@@ -564,6 +572,37 @@ class App:
         self.bar.set(1)
         self.set_steps("done")
         self.set_progress_text("✔ 한국어로 번역했어요", C["ok"])
+
+    # ---------- 브라우저(크롬 확장) 작업 — 링크 작업 중이 아닐 때만 진행 칸에 보여 줌
+    def on_web(self, d):
+        if self.busy:
+            return
+        self.show_progress_card()
+        self.cancel_btn.configure(state="disabled")
+        self.set_steps(None)
+        self.p_title.configure(text="🌐 " + elide(d.get("title") or "브라우저 영상", 44))
+        p = d.get("p", 0)
+        if d["stage"] == "listen":
+            self.bar.set(0.6 * p)
+            self.set_progress_text(f"크롬에서 미리 듣는 중… {int(p * 100)}%")
+        elif d["stage"] == "asr":
+            self.bar.set(0.6 + 0.3 * p)
+            msg = d.get("msg") or ""
+            self.set_progress_text(f"받아쓰기 {int(p * 100)}%" + (f"\n「{elide(msg, 60)}」" if msg and p > 0 else ""))
+        elif d["stage"] == "translate":
+            self.bar.set(0.9 + 0.1 * p)
+            self.set_progress_text(f"번역 {int(p * 100)}%")
+
+    def on_web_done(self, d):
+        if self.busy:
+            return
+        self.bar.set(1)
+        what = "한국어 자막" if d.get("translated") else "일본어 자막"
+        self.set_progress_text(f"✔ 크롬 영상 {what} 완성 ({d.get('lines')}줄) — 크롬에서 재생하세요", C["ok"])
+
+    def on_web_error(self, d):
+        if not self.busy:
+            self.set_progress_text("✖ " + d.get("msg", ""), C["bad"])
 
     def on_error(self, msg):
         self.set_progress_text("✖ " + msg, C["bad"])
