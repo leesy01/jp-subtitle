@@ -38,7 +38,7 @@ ERROR_LOG = DATA_DIR / "errors.txt"
 DEFAULT_CONFIG = {
     "deepl_key": "",
     "claude_key": "",
-    "translator": "claude",    # claude = Claude Sonnet 5.5, deepl = DeepL
+    "translator": "sub",       # sub = Claude 내 구독(Claude Code), claude = Claude API 키, deepl = DeepL
     "out_dir": r"D:\Videos\자막영상" if os.path.isdir("D:\\") else str(Path.home() / "Videos" / "자막영상"),
     "srt_mode": "ko",          # ko = 한국어만, both = 한국어 + 일본어 원문
     "auto_open": True,
@@ -378,8 +378,12 @@ class App:
             self.key_hint.configure(text="")
             self.key_hint.pack_configure(pady=(0, 4))
         else:
-            name = "Claude" if self.cfg["translator"] == "claude" else "DeepL"
-            self.key_hint.configure(text=f"⚠ {name} 키가 없어서 지금은 일본어 자막만 만들어요. ⚙ 설정에서 키를 넣으면 한국어로 번역해요.")
+            if self.cfg["translator"] == "sub":
+                msg = "⚠ Claude Code 를 찾지 못해서 지금은 일본어 자막만 만들어요. ⚙ 설정에서 번역 방법을 바꿀 수 있어요."
+            else:
+                name = "Claude API" if self.cfg["translator"] == "claude" else "DeepL"
+                msg = f"⚠ {name} 키가 없어서 지금은 일본어 자막만 만들어요. ⚙ 설정에서 키를 넣으면 한국어로 번역해요."
+            self.key_hint.configure(text=msg)
             self.key_hint.pack_configure(pady=(0, 10))
 
     # ---------- 저장 위치
@@ -428,6 +432,8 @@ class App:
             log_error("open_out_dir")
 
     def has_translator(self):
+        if self.cfg["translator"] == "sub":
+            return bool(engine.find_claude_cli())
         if self.cfg["translator"] == "claude":
             return bool(self.cfg["claude_key"].strip() or os.environ.get("ANTHROPIC_API_KEY"))
         return bool(self.cfg["deepl_key"].strip())
@@ -435,6 +441,8 @@ class App:
     def translator(self):
         if not self.has_translator():
             return None
+        if self.cfg["translator"] == "sub":
+            return engine.ClaudeSubTranslator()
         if self.cfg["translator"] == "claude":
             return engine.ClaudeTranslator(self.cfg["claude_key"])
         return engine.DeepLTranslator(self.cfg["deepl_key"].strip())
@@ -756,14 +764,16 @@ class App:
                 fill="x", padx=20, pady=(16, 4))
 
         section("번역")
-        tr_names = {"Claude Sonnet 5.5": "claude", "DeepL": "deepl"}
+        tr_names = {"Claude (내 구독)": "sub", "Claude API 키": "claude", "DeepL": "deepl"}
         tr_var = ctk.StringVar(value=next(k for k, v in tr_names.items() if v == self.cfg["translator"]))
-        keys = {"claude": self.cfg["claude_key"], "deepl": self.cfg["deepl_key"]}
+        keys = {"sub": "", "claude": self.cfg["claude_key"], "deepl": self.cfg["deepl_key"]}
         cur = {"v": self.cfg["translator"]}
         krow = ctk.CTkFrame(w, fg_color="transparent")
         key = ctk.CTkEntry(krow, height=34, font=f(12), show="•", fg_color=C["card"], border_color=C["line"])
         key_status = ctk.CTkLabel(w, text="", font=f(11), text_color=C["sub"], anchor="w", justify="left")
         helps = {
+            "sub": ("", "지금 쓰는 Claude 구독으로 번역해요 (Sonnet 5.5, 추가 결제 없음).\n"
+                        "Claude 사용량 한도를 같이 써요 · [확인] 을 누르면 한 줄 시험 번역해요."),
             "claude": ("Claude API 키 (sk-ant-…)",
                        "platform.claude.com → API Keys 에서 만든 키를 붙여 넣으세요.\n"
                        "쓴 만큼 결제 · 영상 1시간 번역에 약 0.3달러 (Sonnet 5.5)"),
@@ -772,13 +782,18 @@ class App:
         }
 
         def show_key(which, first=False):
-            if not first:
+            if not first and cur["v"] != "sub":
                 keys[cur["v"]] = key.get().strip()
+            key.configure(state="normal")
             cur["v"] = which
             key.delete(0, "end")
             if keys[which]:
                 key.insert(0, keys[which])
-            key.configure(placeholder_text=helps[which][0])
+            key.configure(placeholder_text=helps[which][0] or " ")
+            if which == "sub":
+                key.pack_forget()
+            elif not key.winfo_manager():
+                key.pack(side="left", fill="x", expand=True, before=check_btn)
             key_status.configure(text=helps[which][1], text_color=C["sub"])
 
         ctk.CTkSegmentedButton(w, values=list(tr_names), variable=tr_var, font=f(12),
@@ -790,14 +805,17 @@ class App:
         def check_key():
             k = key.get().strip()
             which = cur["v"]
-            if not k:
+            if not k and which != "sub":
                 key_status.configure(text="키를 먼저 넣어 주세요.", text_color=C["warn"])
                 return
             key_status.configure(text="확인 중…", text_color=C["sub"])
 
             def run():
                 try:
-                    if which == "claude":
+                    if which == "sub":
+                        name = engine.ClaudeSubTranslator().check()
+                        msg = (f"✔ 돼요. {name} 로 번역해요.", C["ok"])
+                    elif which == "claude":
                         name = engine.ClaudeTranslator(k).check()
                         msg = (f"✔ 키가 맞아요. {name} 로 번역해요.", C["ok"])
                     else:
@@ -808,8 +826,9 @@ class App:
                 w.after(0, lambda: key_status.configure(text=msg[0], text_color=msg[1]))
             threading.Thread(target=run, daemon=True).start()
 
-        ctk.CTkButton(krow, text="확인", width=60, height=34, font=f(12), fg_color=C["btn"],
-                      hover_color=C["btn_h"], command=check_key).pack(side="left", padx=(8, 0))
+        check_btn = ctk.CTkButton(krow, text="확인", width=60, height=34, font=f(12), fg_color=C["btn"],
+                                  hover_color=C["btn_h"], command=check_key)
+        check_btn.pack(side="left", padx=(8, 0))
         key_status.pack(fill="x", padx=22, pady=(4, 0))
         show_key(cur["v"], first=True)
 
@@ -840,7 +859,8 @@ class App:
                         fg_color=C["accent"]).pack(anchor="w", padx=24, pady=3)
 
         def save():
-            keys[cur["v"]] = key.get().strip()
+            if cur["v"] != "sub":
+                keys[cur["v"]] = key.get().strip()
             self.cfg.update(deepl_key=keys["deepl"], claude_key=keys["claude"], translator=cur["v"], out_dir=out_dir["v"], srt_mode=mode.get(),
                             auto_open=bool(auto.get()))
             save_json(CONFIG_PATH, self.cfg)

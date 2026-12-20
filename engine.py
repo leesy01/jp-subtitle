@@ -517,6 +517,81 @@ class ClaudeTranslator:
                 progress("translate", min(1.0, (batch[-1] + 1) / n), lines[batch[-1]].ko)
 
 
+def find_claude_cli():
+    import shutil
+    p = shutil.which("claude")
+    if p:
+        return p
+    p = os.path.join(os.path.expanduser("~"), ".local", "bin", "claude.exe")
+    return p if os.path.exists(p) else None
+
+
+class ClaudeSubTranslator(ClaudeTranslator):
+    """이 컴퓨터에 로그인된 Claude Code(claude -p)로 번역 → 사용자의 Claude 구독 사용량으로 처리, 추가 결제 없음.
+    도구·설정·MCP 없이 번역만 하게 띄운다. 나눠 보내는 방식·맥락·빠진 줄 다시 묻기는 ClaudeTranslator 와 같다."""
+    name = "Claude(구독)"
+
+    def __init__(self, title=""):
+        self.title = title
+        self.cli = find_claude_cli()
+        self.tokens_in = self.tokens_out = 0
+        import tempfile
+        self.cwd = tempfile.gettempdir()
+
+    def _error(self, e):
+        return e if isinstance(e, TranslateError) else TranslateError(f"Claude 번역 오류: {e}")
+
+    def check(self):
+        got = self._ask("번역할 줄:\n1. こんにちは\n1번을 번역하세요.", {1})
+        if not got:
+            raise TranslateError("Claude 가 답하지 않았어요.")
+        return "Claude Sonnet 5.5 (내 구독)"
+
+    def _ask(self, prompt, ids):
+        if not self.cli:
+            raise TranslateError("Claude Code 를 찾지 못했어요. Claude Code 가 설치돼 있어야 해요.")
+        schema = {"type": "object", "properties": {"lines": {"type": "array", "items": {
+            "type": "object", "properties": {"n": {"type": "integer"}, "ko": {"type": "string"}},
+            "required": ["n", "ko"], "additionalProperties": False}}},
+            "required": ["lines"], "additionalProperties": False}
+        cmd = [self.cli, "-p", "--model", CLAUDE_MODEL, "--output-format", "json", "--tools", "",
+               "--no-session-persistence", "--strict-mcp-config", "--setting-sources", "",
+               "--system-prompt", CLAUDE_SYSTEM, "--json-schema", json.dumps(schema)]
+        try:
+            r = subprocess.run(cmd, input=prompt.encode("utf-8"), capture_output=True, timeout=300,
+                               cwd=self.cwd, creationflags=CREATE_NO_WINDOW)
+        except subprocess.TimeoutExpired:
+            raise TranslateError("Claude 가 너무 오래 답하지 않아요. 잠시 뒤 다시 해 주세요.") from None
+        except OSError as e:
+            raise TranslateError(f"Claude Code 를 실행하지 못했어요 ({e})") from None
+        out = r.stdout.decode("utf-8", "replace").strip()
+        try:
+            d = json.loads(out)
+        except ValueError:
+            err = (r.stderr.decode("utf-8", "replace") + out).lower()
+            if "login" in err or "auth" in err:
+                raise TranslateError("Claude Code 로그인이 필요해요. Claude Code 를 한 번 열어 로그인해 주세요.") from None
+            raise TranslateError("Claude Code 응답을 읽지 못했어요.") from None
+        if d.get("is_error"):
+            msg = str(d.get("result") or "").lower()
+            status = d.get("api_error_status")
+            if status == 429 or "limit" in msg:
+                raise TranslateError("Claude 구독 사용량 한도에 걸렸어요. 한도가 풀린 뒤 목록의 [번역] 을 눌러 주세요.")
+            if status in (401, 403) or "login" in msg or "auth" in msg:
+                raise TranslateError("Claude Code 로그인이 필요해요. Claude Code 를 한 번 열어 로그인해 주세요.")
+            raise TranslateError(f"Claude 오류: {d.get('result') or d.get('subtype')}")
+        u = d.get("usage") or {}
+        self.tokens_in += (u.get("input_tokens") or 0) + (u.get("cache_creation_input_tokens") or 0)
+        self.tokens_out += u.get("output_tokens") or 0
+        data = d.get("structured_output")
+        if not isinstance(data, dict):
+            try:
+                data = json.loads(d.get("result") or "")
+            except ValueError:
+                return {}
+        return {int(x["n"]): str(x["ko"]).strip() for x in data.get("lines", []) if int(x["n"]) in ids}
+
+
 # ---------------------------------------------------------------- 자막 파일
 def fmt_time(t):
     ms = int(round(t * 1000))
