@@ -162,6 +162,7 @@ class WebSubServer:
             warn = ""
             tr = self.get_translator()
             if tr is not None:
+                tr.title = sess.title.removesuffix(" - YouTube")
                 sess.status, sess.progress, sess.message = "translate", 0.0, "번역 중…"
 
                 def tprog(_st, p, _m):

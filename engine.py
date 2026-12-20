@@ -391,6 +391,132 @@ class DeepLTranslator:
                 progress("translate", min(1.0, (i + len(batch)) / n), batch[-1].ko)
 
 
+CLAUDE_MODEL = "claude-sonnet-5-5"
+CLAUDE_PRICE = (2.00, 10.00)        # 입력·출력 100만 토큰당 달러 (Sonnet 5.5)
+
+CLAUDE_SYSTEM = """당신은 일본어 영상의 한국어 자막 번역가입니다.
+번호가 붙은 일본어 자막 줄을 받으면 각 줄을 자연스러운 한국어 자막으로 옮깁니다.
+
+규칙:
+- 줄 수와 번호를 그대로 유지합니다. 줄을 합치거나 나누지 않습니다. 한 줄의 말이 다음 줄로 이어져도 그 줄에 해당하는 부분만 옮깁니다.
+- 자막답게 짧고 읽기 쉽게, 실제 한국 사람이 말하는 구어체로 씁니다. 직역투("~라고 하는 것입니다")는 피합니다.
+- 화자의 말투를 살립니다: 존댓말·반말, 격식, 감정, 말버릇. 같은 사람의 말투는 앞뒤 줄과 일관되게 유지합니다.
+- 인물·지명·작품 이름은 한국에서 통용되는 표기를 쓰고, 한 번 정한 표기는 계속 같게 씁니다.
+- 일본어 받아쓰기는 음성 인식이라 동음이의어 오류(예: 傷害/障害)나 빠진 글자가 있을 수 있습니다. 앞뒤 맥락과 영상 제목으로 원래 뜻을 짐작해 번역합니다.
+- "えー", "あの" 같은 군말만 있는 줄은 "음", "저기"처럼 짧게 옮깁니다. 빈 문자열로 두지 않습니다.
+- 설명, 주석, 괄호 속 원문은 붙이지 않습니다."""
+
+
+class ClaudeTranslator:
+    """Claude API (Sonnet 5.5). 40줄씩 보내되, 앞 줄(원문+이미 번역한 한국어)과 뒤 줄을 맥락으로 같이 줘서
+    말투·호칭·이름 표기를 영상 전체에서 맞춘다. 키를 비워 두면 환경 변수/로그인 정보를 쓴다."""
+    name = "Claude"
+    BATCH = 40
+    CONTEXT_BEFORE = 10
+    CONTEXT_AFTER = 5
+
+    def __init__(self, key="", title=""):
+        import anthropic
+        self._anthropic = anthropic
+        self.title = title
+        self.client = anthropic.Anthropic(api_key=key.strip()) if key.strip() else anthropic.Anthropic()
+        self.tokens_in = 0
+        self.tokens_out = 0
+
+    @property
+    def cost_usd(self):
+        return (self.tokens_in * CLAUDE_PRICE[0] + self.tokens_out * CLAUDE_PRICE[1]) / 1_000_000
+
+    def _error(self, e):
+        a = self._anthropic
+        if isinstance(e, a.AuthenticationError):
+            return TranslateError("Claude API 키가 맞지 않아요. 설정에서 키를 확인해 주세요.")
+        if isinstance(e, a.PermissionDeniedError):
+            return TranslateError("이 API 키로는 Claude 를 쓸 수 없어요 (권한 없음).")
+        if isinstance(e, a.RateLimitError):
+            return TranslateError("Claude 요청이 너무 많아요. 잠시 뒤 [번역] 을 다시 눌러 주세요.")
+        if isinstance(e, a.APIStatusError):
+            if "credit balance" in str(e).lower():
+                return TranslateError("Claude API 크레딧이 부족해요. Console → Billing 에서 충전해 주세요.")
+            return TranslateError(f"Claude 오류 ({e.status_code})")
+        if isinstance(e, a.APIConnectionError):
+            return TranslateError("인터넷 연결을 확인해 주세요 (Claude 에 연결 안 됨).")
+        if isinstance(e, TypeError) and "api_key" in str(e).lower():
+            return TranslateError("Claude API 키가 없어요. 설정에서 키를 넣어 주세요.")
+        return TranslateError(f"Claude 번역 오류: {e}")
+
+    def check(self):
+        """키 확인 (요금 안 드는 요청). 모델 표시 이름을 돌려준다."""
+        try:
+            return self.client.models.retrieve(CLAUDE_MODEL).display_name
+        except Exception as e:      # noqa: BLE001
+            raise self._error(e) from None
+
+    def _ask(self, prompt, ids):
+        schema = {
+            "type": "object",
+            "properties": {"lines": {"type": "array", "items": {
+                "type": "object",
+                "properties": {"n": {"type": "integer"}, "ko": {"type": "string"}},
+                "required": ["n", "ko"], "additionalProperties": False}}},
+            "required": ["lines"], "additionalProperties": False,
+        }
+        try:
+            r = self.client.beta.messages.create(
+                model=CLAUDE_MODEL,
+                max_tokens=16000,
+                betas=["server-side-fallback-2026-07-01"],
+                fallbacks="default",                       # 드물게 거절되면 서버가 다른 모델로 이어서
+                system=CLAUDE_SYSTEM,
+                output_config={"effort": "medium", "format": {"type": "json_schema", "schema": schema}},
+                messages=[{"role": "user", "content": prompt}],
+            )
+        except Exception as e:      # noqa: BLE001
+            raise self._error(e) from None
+        self.tokens_in += r.usage.input_tokens or 0
+        self.tokens_out += r.usage.output_tokens or 0
+        if r.stop_reason == "refusal":
+            return {}
+        text = next((b.text for b in r.content if b.type == "text"), "")
+        try:
+            data = json.loads(text)
+        except ValueError:
+            return {}
+        return {int(x["n"]): x["ko"].strip() for x in data.get("lines", []) if int(x["n"]) in ids}
+
+    def translate(self, lines, progress=None, cancel=None):
+        n = len(lines)
+        for i in range(0, n, self.BATCH):
+            if cancel and cancel.is_set():
+                raise Cancelled()
+            batch = list(range(i, min(n, i + self.BATCH)))
+            parts = []
+            if self.title:
+                parts.append(f"영상 제목: {self.title}")
+            before = range(max(0, i - self.CONTEXT_BEFORE), i)
+            if before:
+                parts.append("앞 장면 (참고용, 번역하지 마세요):\n" + "\n".join(
+                    f"{lines[j].ja}  →  {lines[j].ko}" for j in before))
+            parts.append("번역할 줄:\n" + "\n".join(f"{j + 1}. {lines[j].ja}" for j in batch))
+            after = range(i + self.BATCH, min(n, i + self.BATCH + self.CONTEXT_AFTER))
+            if after:
+                parts.append("뒤 장면 (참고용, 번역하지 마세요):\n" + "\n".join(lines[j].ja for j in after))
+            parts.append(f"{batch[0] + 1}번부터 {batch[-1] + 1}번까지 {len(batch)}줄을 모두 번역하세요.")
+            ids = {j + 1 for j in batch}
+            got = self._ask("\n\n".join(parts), ids)
+            missing = ids - set(got)
+            if missing and len(missing) < len(ids):       # 몇 줄 빠졌으면 그 줄만 다시
+                retry = "\n".join(f"{j}. {lines[j - 1].ja}" for j in sorted(missing))
+                got.update(self._ask((f"영상 제목: {self.title}\n\n" if self.title else "") +
+                                     "번역할 줄:\n" + retry, missing))
+            elif missing:                                  # 통째로 실패했으면 한 번 더
+                got = self._ask("\n\n".join(parts), ids)
+            for j in batch:
+                lines[j].ko = got.get(j + 1, "")
+            if progress:
+                progress("translate", min(1.0, (batch[-1] + 1) / n), lines[batch[-1]].ko)
+
+
 # ---------------------------------------------------------------- 자막 파일
 def fmt_time(t):
     ms = int(round(t * 1000))
@@ -460,6 +586,7 @@ def run_job(job, translator=None, srt_mode="ko", progress=None, cancel=None, tmp
 
     if translator is not None:
         prog("translate", 0, f"{translator.name} 로 번역 중…")
+        translator.title = job.title
         translator.translate(job.lines, prog, cancel)
         job.translated = True
 

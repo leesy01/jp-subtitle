@@ -37,6 +37,8 @@ ERROR_LOG = DATA_DIR / "errors.txt"
 
 DEFAULT_CONFIG = {
     "deepl_key": "",
+    "claude_key": "",
+    "translator": "claude",    # claude = Claude Sonnet 5.5, deepl = DeepL
     "out_dir": r"D:\Videos\자막영상" if os.path.isdir("D:\\") else str(Path.home() / "Videos" / "자막영상"),
     "srt_mode": "ko",          # ko = 한국어만, both = 한국어 + 일본어 원문
     "auto_open": True,
@@ -372,11 +374,12 @@ class App:
             self.url.insert(0, m.group(0))
 
     def refresh_key_hint(self):
-        if self.cfg["deepl_key"].strip():
+        if self.has_translator():
             self.key_hint.configure(text="")
             self.key_hint.pack_configure(pady=(0, 4))
         else:
-            self.key_hint.configure(text="⚠ DeepL 키가 없어서 지금은 일본어 자막만 만들어요. ⚙ 설정에서 키를 넣으면 한국어로 번역해요.")
+            name = "Claude" if self.cfg["translator"] == "claude" else "DeepL"
+            self.key_hint.configure(text=f"⚠ {name} 키가 없어서 지금은 일본어 자막만 만들어요. ⚙ 설정에서 키를 넣으면 한국어로 번역해요.")
             self.key_hint.pack_configure(pady=(0, 10))
 
     # ---------- 저장 위치
@@ -424,9 +427,17 @@ class App:
         except Exception:
             log_error("open_out_dir")
 
+    def has_translator(self):
+        if self.cfg["translator"] == "claude":
+            return bool(self.cfg["claude_key"].strip() or os.environ.get("ANTHROPIC_API_KEY"))
+        return bool(self.cfg["deepl_key"].strip())
+
     def translator(self):
-        k = self.cfg["deepl_key"].strip()
-        return engine.DeepLTranslator(k) if k else None
+        if not self.has_translator():
+            return None
+        if self.cfg["translator"] == "claude":
+            return engine.ClaudeTranslator(self.cfg["claude_key"])
+        return engine.DeepLTranslator(self.cfg["deepl_key"].strip())
 
     # ---------- 작업
     def start(self):
@@ -483,6 +494,9 @@ class App:
         if not lines:
             raise RuntimeError("받아쓴 기록을 찾지 못했어요. 다시 만들어 주세요.")
         tr = self.translator()
+        if tr is None:
+            raise RuntimeError("번역 키가 없어요. ⚙ 설정에서 키를 넣어 주세요.")
+        tr.title = item.get("title", "")
 
         def prog(stage, p, msg):
             self.q.put(("progress", (stage, p, msg, item["title"])))
@@ -505,7 +519,7 @@ class App:
         idx = STEP_ORDER.index(current) if current in STEP_ORDER else (len(STEP_ORDER) if current == "done" else -1)
         for i, k in enumerate(STEP_ORDER):
             lb = self.step_lbl[k]
-            if k == "translate" and not self.cfg["deepl_key"].strip() and current != "translate":
+            if k == "translate" and not self.has_translator() and current != "translate":
                 lb.configure(text="번역 (키 없음)", fg_color=C["bg"], text_color=C["line"], width=100)
                 continue
             lb.configure(text=STAGES[k][0], width=80)
@@ -625,7 +639,7 @@ class App:
             ctk.CTkLabel(self.list, text="아직 만든 자막이 없어요.\n유튜브 링크를 붙여 넣고 ‘자막 만들기’를 눌러 보세요.",
                          font=f(12), text_color=C["sub"]).pack(pady=30)
             return
-        has_key = bool(self.cfg["deepl_key"].strip())
+        has_key = self.has_translator()
         for h in items[:50]:
             row = ctk.CTkFrame(self.list, fg_color="transparent")
             row.pack(fill="x", padx=4, pady=4)
@@ -733,7 +747,7 @@ class App:
         f = self.f
         w = self.set_win = ctk.CTkToplevel(self.root, fg_color=C["bg"])
         w.title("설정")
-        w.geometry("520x470")
+        w.geometry("520x540")
         w.transient(self.root)
         w.after(100, w.focus)
 
@@ -741,18 +755,41 @@ class App:
             ctk.CTkLabel(w, text=text, font=f(13, True), text_color=C["fg"], anchor="w").pack(
                 fill="x", padx=20, pady=(16, 4))
 
-        section("DeepL 번역 키")
+        section("번역")
+        tr_names = {"Claude Sonnet 5.5": "claude", "DeepL": "deepl"}
+        tr_var = ctk.StringVar(value=next(k for k, v in tr_names.items() if v == self.cfg["translator"]))
+        keys = {"claude": self.cfg["claude_key"], "deepl": self.cfg["deepl_key"]}
+        cur = {"v": self.cfg["translator"]}
         krow = ctk.CTkFrame(w, fg_color="transparent")
+        key = ctk.CTkEntry(krow, height=34, font=f(12), show="•", fg_color=C["card"], border_color=C["line"])
+        key_status = ctk.CTkLabel(w, text="", font=f(11), text_color=C["sub"], anchor="w", justify="left")
+        helps = {
+            "claude": ("Claude API 키 (sk-ant-…)",
+                       "platform.claude.com → API Keys 에서 만든 키를 붙여 넣으세요.\n"
+                       "쓴 만큼 결제 · 영상 1시간 번역에 약 0.3달러 (Sonnet 5.5)"),
+            "deepl": ("DeepL API 키 (xxxxxxxx-…:fx)",
+                      "deepl.com → 계정 → API 키 에서 복사해 붙여 넣으세요 (무료: 한 달 50만 자)"),
+        }
+
+        def show_key(which, first=False):
+            if not first:
+                keys[cur["v"]] = key.get().strip()
+            cur["v"] = which
+            key.delete(0, "end")
+            if keys[which]:
+                key.insert(0, keys[which])
+            key.configure(placeholder_text=helps[which][0])
+            key_status.configure(text=helps[which][1], text_color=C["sub"])
+
+        ctk.CTkSegmentedButton(w, values=list(tr_names), variable=tr_var, font=f(12),
+                               selected_color=C["accent"], selected_hover_color=C["accent_h"],
+                               command=lambda v: show_key(tr_names[v])).pack(anchor="w", padx=20, pady=(0, 8))
         krow.pack(fill="x", padx=20)
-        key = ctk.CTkEntry(krow, height=34, font=f(12), show="•", fg_color=C["card"], border_color=C["line"],
-                           placeholder_text="DeepL API 키 (xxxxxxxx-…:fx)")
-        key.insert(0, self.cfg["deepl_key"])
         key.pack(side="left", fill="x", expand=True)
-        key_status = ctk.CTkLabel(w, text="deepl.com → 계정 → API 키 에서 복사해 붙여 넣으세요 (무료: 한 달 50만 자)",
-                                  font=f(11), text_color=C["sub"], anchor="w")
 
         def check_key():
             k = key.get().strip()
+            which = cur["v"]
             if not k:
                 key_status.configure(text="키를 먼저 넣어 주세요.", text_color=C["warn"])
                 return
@@ -760,8 +797,12 @@ class App:
 
             def run():
                 try:
-                    used, limit = engine.DeepLTranslator(k).usage()
-                    msg = (f"✔ 키가 맞아요. 이번 달 {used:,} / {limit:,}자 사용", C["ok"])
+                    if which == "claude":
+                        name = engine.ClaudeTranslator(k).check()
+                        msg = (f"✔ 키가 맞아요. {name} 로 번역해요.", C["ok"])
+                    else:
+                        used, limit = engine.DeepLTranslator(k).usage()
+                        msg = (f"✔ 키가 맞아요. 이번 달 {used:,} / {limit:,}자 사용", C["ok"])
                 except Exception as e:      # noqa: BLE001
                     msg = (f"✖ {e}", C["bad"])
                 w.after(0, lambda: key_status.configure(text=msg[0], text_color=msg[1]))
@@ -770,6 +811,7 @@ class App:
         ctk.CTkButton(krow, text="확인", width=60, height=34, font=f(12), fg_color=C["btn"],
                       hover_color=C["btn_h"], command=check_key).pack(side="left", padx=(8, 0))
         key_status.pack(fill="x", padx=22, pady=(4, 0))
+        show_key(cur["v"], first=True)
 
         section("저장 폴더")
         drow = ctk.CTkFrame(w, fg_color="transparent")
@@ -798,7 +840,8 @@ class App:
                         fg_color=C["accent"]).pack(anchor="w", padx=24, pady=3)
 
         def save():
-            self.cfg.update(deepl_key=key.get().strip(), out_dir=out_dir["v"], srt_mode=mode.get(),
+            keys[cur["v"]] = key.get().strip()
+            self.cfg.update(deepl_key=keys["deepl"], claude_key=keys["claude"], translator=cur["v"], out_dir=out_dir["v"], srt_mode=mode.get(),
                             auto_open=bool(auto.get()))
             save_json(CONFIG_PATH, self.cfg)
             self.refresh_key_hint()
