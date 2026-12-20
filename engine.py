@@ -92,11 +92,33 @@ def ydl_opts(**extra):
     return o
 
 
+def friendly_error(msg):
+    """yt-dlp 의 영어 오류를 알아듣기 쉬운 말로."""
+    m = msg.lower()
+    if "10054" in m or "connection aborted" in m or "connection reset" in m or "timed out" in m \
+            or "getaddrinfo" in m or "name resolution" in m:
+        return "이 사이트에 연결할 수 없어요. (국내에서 접속이 막혀 있거나, 다운로드를 거부하는 사이트예요)"
+    if "unsupported url" in m or "no video formats" in m or "unable to extract" in m:
+        return "이 주소에서 영상을 찾지 못했어요. (지원하지 않는 사이트이거나 영상 받기를 막아 둔 사이트예요)"
+    if "sign in" in m or "login" in m or "age" in m and "restrict" in m or "members" in m:
+        return "로그인이 필요한 영상(연령 제한·멤버십)이라 받을 수 없어요."
+    if "private" in m or "unavailable" in m or "not available" in m or "removed" in m:
+        return "비공개이거나 지워진 영상이에요."
+    if "drm" in m:
+        return "복사 방지(DRM)가 걸린 영상이라 받을 수 없어요."
+    if "geo" in m or "your country" in m:
+        return "이 나라에서는 볼 수 없게 막힌 영상이에요."
+    return "영상을 받지 못했어요. (" + msg.replace("ERROR: ", "")[-120:] + ")"
+
+
 def probe(url):
     """영상 정보만 (제목·길이·id). 받기 전에 확인용."""
     import yt_dlp
-    with yt_dlp.YoutubeDL(ydl_opts()) as y:
-        info = y.extract_info(url, download=False)
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts(logger=_QuietLogger())) as y:
+            info = y.extract_info(url, download=False)
+    except yt_dlp.utils.DownloadError as e:
+        raise RuntimeError(friendly_error(str(e))) from None
     if info.get("live_status") == "is_live":
         raise RuntimeError("라이브 방송은 아직 끝나지 않아서 자막을 만들 수 없어요.")
     return info
@@ -158,12 +180,7 @@ def _download(url, formats, progress, stage, cancel, **extra):
             if i < len(formats) - 1:
                 time.sleep(1.0)
                 continue
-    msg = str(last or "")
-    if "Sign in" in msg or "age" in msg.lower():
-        raise RuntimeError("로그인이 필요한 영상(연령 제한·멤버십)이라 받을 수 없어요.")
-    if "Private" in msg or "unavailable" in msg.lower():
-        raise RuntimeError("비공개이거나 볼 수 없는 영상이에요.")
-    raise RuntimeError(f"영상을 받지 못했어요. ({msg.replace('ERROR: ', '')[-120:]})")
+    raise RuntimeError(friendly_error(str(last or "")))
 
 
 def download_audio(url, tmp_dir, progress=None, cancel=None):
