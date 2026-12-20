@@ -30,7 +30,7 @@ function Find-Python {
 }
 $Py = Find-Python
 if (-not $Py) {
-    Say ' [1/4] 파이썬을 설치할게요...' Yellow
+    Say ' [1/5] 파이썬을 설치할게요...' Yellow
     if (Get-Command winget -ErrorAction SilentlyContinue) {
         winget install -e --id Python.Python.3.13 --scope user --silent --accept-package-agreements --accept-source-agreements
         $Py = Find-Python
@@ -45,11 +45,11 @@ if (-not $Py) {
         exit 1
     }
 }
-Say " [1/4] 파이썬 확인: $Py" Green
+Say " [1/5] 파이썬 확인: $Py" Green
 
 # ---------- 2. 부품
 Say ''
-Say ' [2/4] 필요한 부품을 받는 중... (그래픽카드용 부품 때문에 2~3GB, 오래 걸려요)' Yellow
+Say ' [2/5] 필요한 부품을 받는 중... (그래픽카드용 부품 때문에 2~3GB, 오래 걸려요)' Yellow
 & $Py -m pip install --upgrade pip -q --disable-pip-version-check
 & $Py -m pip install -r (Join-Path $Here 'requirements.txt') --disable-pip-version-check
 if ($LASTEXITCODE -ne 0) {
@@ -61,7 +61,44 @@ if ($LASTEXITCODE -ne 0) {
 }
 Say ' 부품 설치 끝' Green
 
-# ---------- 3. 바로가기
+# ---------- 3. 자동 업데이트 (이 폴더를 GitHub 저장소와 연결 → 앱이 켜져 있으면 새 버전을 알아서 받음)
+Say ''
+function Find-Git {
+    $g = Get-Command git -ErrorAction SilentlyContinue
+    if ($g) { return $g.Source }
+    foreach ($p in "$env:ProgramFiles\Git\cmd\git.exe", "$env:LOCALAPPDATA\Programs\Git\cmd\git.exe") {
+        if (Test-Path $p) { return $p }
+    }
+    return $null
+}
+$Git = Find-Git
+if (-not $Git -and -not $Test -and (Get-Command winget -ErrorAction SilentlyContinue)) {
+    Say ' [3/5] 자동 업데이트에 쓸 Git 을 설치할게요...' Yellow
+    winget install -e --id Git.Git --silent --accept-package-agreements --accept-source-agreements
+    $Git = Find-Git
+}
+if (-not $Git) {
+    Say ' [3/5] Git 을 설치하지 못해서 자동 업데이트는 꺼져 있어요. (자막 메이커는 그대로 쓸 수 있어요)' Yellow
+} elseif ($Test) {
+    Say " [3/5] Git 확인: $Git (시험이라 연결은 건너뜀)" Green
+} else {
+    if (-not (Test-Path (Join-Path $Here '.git'))) {
+        & $Git -C $Here init -q -b main
+        & $Git -C $Here remote add origin 'https://github.com/leesy01/jp-subtitle.git'
+    }
+    Say ' [3/5] GitHub 와 연결하는 중... 로그인 창이 뜨면 내 GitHub 계정으로 로그인해 주세요.' Yellow
+    & $Git -C $Here fetch -q origin main
+    if ($LASTEXITCODE -eq 0) {
+        & $Git -C $Here reset -q --hard origin/main
+        & $Git -C $Here branch -q --set-upstream-to=origin/main main 2>$null
+        Say ' [3/5] 자동 업데이트 켜짐: 자막 메이커가 켜져 있으면 새 버전을 알아서 받아요' Green
+    } else {
+        Say ' [3/5] GitHub 연결에 실패했어요. 자동 업데이트 없이 설치를 계속할게요.' Yellow
+        Say '       (나중에 설치.bat 을 다시 실행하면 다시 시도해요)'
+    }
+}
+
+# ---------- 4. 바로가기
 Say ''
 $name = if ($Test) { '자막 메이커 설치시험.lnk' } else { '자막 메이커.lnk' }
 $lnk = Join-Path ([Environment]::GetFolderPath('Desktop')) $name
@@ -71,13 +108,13 @@ $s.Arguments = '"' + (Join-Path $Here 'app.py') + '"'
 $s.WorkingDirectory = $Here
 $s.IconLocation = Join-Path $Here 'icon.ico'
 $s.Save()
-Say " [3/4] 바탕화면에 '자막 메이커' 바로가기를 만들었어요" Green
+Say " [4/5] 바탕화면에 '자막 메이커' 바로가기를 만들었어요" Green
 
-# ---------- 4. Claude Code
+# ---------- 5. Claude Code
 Say ''
 $Claude = Join-Path $env:USERPROFILE '.local\bin\claude.exe'
 if (-not (Test-Path $Claude)) {
-    Say ' [4/4] 번역에 쓸 Claude Code 가 없어요.' Yellow
+    Say ' [5/5] 번역에 쓸 Claude Code 가 없어요.' Yellow
     Say '       Claude 유료 구독(Pro 이상)이 있으면 Y, 없으면 N (나중에 DeepL 키로도 번역할 수 있어요)'
     $a = if ($Test) { 'N' } else { Read-Host '  Claude Code 를 설치할까요? (Y/N)' }
     if ($a -match '^[yYㅛ]') {
@@ -86,7 +123,7 @@ if (-not (Test-Path $Claude)) {
     }
 }
 if (Test-Path $Claude) {
-    Say ' [4/4] Claude Code 확인. 이제 Claude 계정으로 로그인할게요.' Green
+    Say ' [5/5] Claude Code 확인. 이제 Claude 계정으로 로그인할게요.' Green
     Say '       새 창이 열리면 질문은 Enter 로 넘기고, 브라우저에서 내 Claude 계정으로 로그인하세요.'
     Say '       로그인이 끝나면 그 창에 /exit 를 입력해 닫아 주세요. (이미 로그인했으면 그냥 /exit)'
     Wait-Key ' 준비되면 Enter'

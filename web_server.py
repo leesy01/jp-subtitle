@@ -553,14 +553,31 @@ class WebSubServer:
             def do_POST(self):
                 self._go("POST")
 
-        try:
-            self.httpd = ThreadingHTTPServer(("127.0.0.1", PORT), H)
-        except OSError as e:
-            self.error = f"포트 {PORT} 를 쓸 수 없어요 ({e})"
-            return False
+        for i in range(20):     # 새 버전으로 다시 켤 때 이전 앱이 포트를 놓을 때까지 잠깐 기다림
+            try:
+                self.httpd = ThreadingHTTPServer(("127.0.0.1", PORT), H)
+                break
+            except OSError as e:
+                if i == 19:
+                    self.error = f"포트 {PORT} 를 쓸 수 없어요 ({e})"
+                    return False
+                time.sleep(0.5)
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
         threading.Thread(target=self._janitor, daemon=True).start()
         return True
+
+    def is_idle(self):
+        """크롬에서 듣거나 받아쓰는 중인 게 없으면 True (새 버전으로 다시 켜도 되는지)."""
+        done = ("ready", "error", "cancelled")
+        return all(s.status in done for s in list(self.sessions.values())) and \
+            all(j.status in done for j in list(self.jobs.values()))
+
+    def stop(self):
+        try:
+            self.httpd.shutdown()
+            self.httpd.server_close()
+        except Exception:       # noqa: BLE001
+            pass
 
     def _janitor(self):
         """소리가 10분 넘게 안 온 세션은 정리 (탭을 닫았을 때 등)."""

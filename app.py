@@ -431,6 +431,7 @@ class App:
             log_error("web_server: " + str(self.web.error))
         r.bind("<FocusIn>", self.on_focus, add="+")
         r.after(100, self.poll)
+        r.after(5000, self.check_update)        # GitHub 에 새 버전이 있으면 받아서 다시 켬
 
     # ---------- 입력
     def paste(self):
@@ -1175,6 +1176,37 @@ class App:
                       hover_color=C["accent_h"], command=save).pack(side="right")
         ctk.CTkButton(brow, text="닫기", width=80, height=36, font=f(12), fg_color=C["btn"],
                       hover_color=C["btn_h"], command=w.destroy).pack(side="right", padx=8)
+
+    # ---------- 자동 업데이트 (설치.bat 이 이 폴더를 GitHub 와 연결해 둔 경우)
+    UPDATE_EVERY = 6 * 3600 * 1000
+
+    def check_update(self):
+        import updater
+
+        def work():
+            files = updater.check_and_update()
+            if files:
+                self.q.put(("updated", files))
+        threading.Thread(target=work, daemon=True).start()
+        self.root.after(self.UPDATE_EVERY, self.check_update)
+
+    def on_updated(self, files):
+        self.update_ready = True
+        self.restart_when_idle()
+
+    def restart_when_idle(self):
+        """새 버전 파일은 이미 받아 둠 → 하던 일이 끝나면 다시 켠다."""
+        if self.busy or not self.web.is_idle():
+            self.root.after(30000, self.restart_when_idle)
+            return
+        import subprocess
+        self.web.stop()
+        exe = sys.executable
+        if os.path.basename(exe).lower() == "python.exe":
+            exe = os.path.join(os.path.dirname(exe), "pythonw.exe")
+        subprocess.Popen([exe, os.path.abspath(__file__)], cwd=os.path.dirname(os.path.abspath(__file__)))
+        self.root.destroy()
+        os._exit(0)
 
     def run(self):
         self.root.mainloop()
