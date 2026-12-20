@@ -21,6 +21,17 @@
       }
     });
 
+  const muteTab = (muted, was) =>
+    new Promise((res) => {
+      try {
+        chrome.runtime.sendMessage({ type: "muteTab", muted, was }, (r) => {
+          res(chrome.runtime.lastError || !r ? { ok: false } : r);
+        });
+      } catch (e) {
+        res({ ok: false });
+      }
+    });
+
   const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
   const fmtMin = (sec) => {
     sec = Math.max(0, Math.round(sec));
@@ -227,7 +238,11 @@
       this.mainDur = v.duration;
       this.state = "listening";
       this.startedAt = Date.now();
-      v.muted = true;
+      // 사이트가 "창을 벗어남 / 탭 가려짐"을 몰라서 영상을 안 멈추게 (page.js)
+      document.documentElement.dataset.jpsubListening = "1";
+      // 영상 대신 탭 소리를 끈다 — 소리 꺼진 영상은 크롬·사이트가 뒤에서 멈추기도 해서
+      this.tabMute = await muteTab(true);
+      v.muted = !this.tabMute.ok;
       v.currentTime = 0;
       v.playbackRate = RATE;
       try {
@@ -237,6 +252,20 @@
       }
       this.onEnded = () => { if (!this.inAd()) this.finish(); };
       v.addEventListener("ended", this.onEnded);
+      // 그래도 멈추면 (다른 곳 클릭, 사이트가 멈춤 등) 바로 이어서 재생
+      this.resumes = [];
+      this.onPause = () => {
+        if (this.state !== "listening" || v.ended) return;
+        setTimeout(() => {
+          if (this.state !== "listening" || !v.paused || v.ended) return;
+          const now = Date.now();
+          this.resumes = this.resumes.filter((t) => now - t < 10000);
+          if (this.resumes.length >= 8) return; // 사이트가 계속 멈추면 싸우지 않음 (막대에 안내)
+          this.resumes.push(now);
+          v.play().catch(() => {});
+        }, 300);
+      };
+      v.addEventListener("pause", this.onPause);
     }
 
     // 광고: 같은 <video> 에서 다른 영상(길이가 다름)이 재생되거나 유튜브가 광고 표시를 붙임
@@ -307,7 +336,7 @@
     onAudio(data) {
       if (this.state !== "listening" || this.v.paused || this.v.seeking) return;
       if (this.inAd()) { this.rateFixes = 0; return; } // 광고 소리는 안 모음, 배속도 안 건드림
-      if (!this.v.muted) this.v.muted = true;            // 광고 뒤에 소리가 다시 켜졌으면 끔
+      if (!(this.tabMute && this.tabMute.ok) && !this.v.muted) this.v.muted = true; // 탭 음소거가 안 될 때만
       const c = new Float32Array(data);
       this.chunks.push(c);
       this.chunkLen += c.length;
@@ -341,9 +370,14 @@
     restore() {
       const v = this.v;
       if (this.onEnded) v.removeEventListener("ended", this.onEnded);
+      if (this.onPause) v.removeEventListener("pause", this.onPause);
+      this.onPause = null;
+      delete document.documentElement.dataset.jpsubListening;
+      v.pause();
       v.playbackRate = this.saved ? this.saved.rate : 1;
       v.muted = this.saved ? this.saved.muted : false;
-      v.pause();
+      if (this.tabMute && this.tabMute.ok) muteTab("restore", this.tabMute.was);
+      this.tabMute = null;
       try { v.currentTime = 0; } catch (e) {}
     }
 
@@ -414,7 +448,7 @@
         if (this.reattach && (!this.curTrack || this.curTrack.readyState !== "live")) this.reattach();
         const v = this.v, d = this.mainDur || v.duration || 1;
         const left = (d - v.currentTime) / (v.playbackRate || 1);
-        const hint = document.hidden ? " (탭을 띄워 두세요)" : "";
+        const hint = "";
         this.ui({
           text: `미리 듣는 중 ${Math.round((v.currentTime / d) * 100)}% · 약 ${fmtMin(left)} 남음${hint}`,
           prog: v.currentTime / d,
@@ -423,7 +457,9 @@
         if (this.inAd())
           this.tText.textContent = "광고 중 — 끝나면 이어서 들어요";
         else if (v.paused && !v.ended && Date.now() - this.startedAt > 3000)
-          this.tText.textContent = "일시정지됨 — 재생하면 이어서 들어요";
+          this.tText.textContent = (this.resumes || []).length >= 8
+            ? "이 사이트가 영상을 계속 멈춰요 — 이 탭을 띄워 두세요"
+            : "일시정지됨 — 재생하면 이어서 들어요";
       } else if (this.state === "processing") {
         this.ui({ text: this.procMsg, prog: this.procProg, a: { label: "취소", fn: () => this.stop() } });
       }
