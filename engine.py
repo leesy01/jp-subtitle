@@ -375,7 +375,14 @@ class DeepLTranslator:
                 raise TranslateError("DeepL 키가 맞지 않아요.")
             raise TranslateError(f"DeepL 오류 ({e.code})")
 
-    def translate(self, lines, progress=None, cancel=None):
+    def translate(self, lines, progress=None, cancel=None, only_missing=False):
+        self.failed, self.fail_reasons = 0, {}
+        if only_missing:        # 빠진 줄만: 그 줄들만 모아서 (맥락은 줄 단위라 순서대로면 충분)
+            idx = [j for j, l in enumerate(lines) if not (l.ko or "").strip()]
+            sub = [lines[j] for j in idx]
+            if sub:
+                self.translate(sub, progress, cancel)
+            return
         n = len(lines)
         for i in range(0, n, self.BATCH):
             if cancel and cancel.is_set():
@@ -387,6 +394,7 @@ class DeepLTranslator:
             out = self._post([ln.ja for ln in batch], context)
             for ln, ko in zip(batch, out):
                 ln.ko = ko.strip()
+            self.failed += sum(1 for ln in batch if not ln.ko)
             if progress:
                 progress("translate", min(1.0, (i + len(batch)) / n), batch[-1].ko)
 
@@ -476,47 +484,81 @@ class ClaudeTranslator:
         self.tokens_in += r.usage.input_tokens or 0
         self.tokens_out += r.usage.output_tokens or 0
         if r.stop_reason == "refusal":
+            self.last_fail = "refusal"
             return {}
         text = next((b.text for b in r.content if b.type == "text"), "")
         try:
             data = json.loads(text)
         except ValueError:
+            self.last_fail = "format"
             return {}
+        self.last_fail = ""
         return {int(x["n"]): x["ko"].strip() for x in data.get("lines", []) if int(x["n"]) in ids}
 
     FIRST_BATCH = 8     # 첫 묶음은 작게 → 번역 도중 바로 볼 때 첫 한국어 자막이 몇 초 만에 나옴
 
-    def translate(self, lines, progress=None, cancel=None):
+    def translate(self, lines, progress=None, cancel=None, only_missing=False):
+        """only_missing: 아직 한국어가 없는 줄만 (목록의 [번역] — 지난번에 빠진 줄 채우기).
+        끝나면 self.failed = 번역 못 한 줄 수, self.fail_reasons = 이유별 횟수."""
+        self.failed = 0
+        self.fail_reasons = {}
+        self.last_fail = ""
+        if only_missing:
+            todo = [j for j, l in enumerate(lines) if not (l.ko or "").strip()]
+            for a in range(0, len(todo), 10):          # 빠진 줄은 10줄씩 (앞뒤 맥락은 그대로 붙임)
+                if cancel and cancel.is_set():
+                    raise Cancelled()
+                self._translate_batch(lines, todo[a:a + 10])
+                if progress:
+                    progress("translate", min(1.0, (a + 10) / len(todo)), lines[todo[min(a + 9, len(todo) - 1)]].ko)
+            return
         n = len(lines)
         starts = [0] + list(range(self.FIRST_BATCH, n, self.BATCH)) if n > self.FIRST_BATCH else [0]
         for k, i in enumerate(starts):
             if cancel and cancel.is_set():
                 raise Cancelled()
             end = starts[k + 1] if k + 1 < len(starts) else n
-            batch = list(range(i, end))
-            parts = []
-            # 영상 제목은 보내지 않는다 (사용자 요청: 이 컴퓨터 밖으로는 번역할 대사만)
-            before = range(max(0, i - self.CONTEXT_BEFORE), i)
-            if before:
-                parts.append("앞 장면 (참고용, 번역하지 마세요):\n" + "\n".join(
-                    f"{lines[j].ja}  →  {lines[j].ko}" for j in before))
-            parts.append("번역할 줄:\n" + "\n".join(f"{j + 1}. {lines[j].ja}" for j in batch))
-            after = range(end, min(n, end + self.CONTEXT_AFTER))
-            if after:
-                parts.append("뒤 장면 (참고용, 번역하지 마세요):\n" + "\n".join(lines[j].ja for j in after))
-            parts.append(f"{batch[0] + 1}번부터 {batch[-1] + 1}번까지 {len(batch)}줄을 모두 번역하세요.")
-            ids = {j + 1 for j in batch}
-            got = self._ask("\n\n".join(parts), ids)
-            missing = ids - set(got)
-            if missing and len(missing) < len(ids):       # 몇 줄 빠졌으면 그 줄만 다시
-                retry = "\n".join(f"{j}. {lines[j - 1].ja}" for j in sorted(missing))
-                got.update(self._ask("번역할 줄:\n" + retry, missing))
-            elif missing:                                  # 통째로 실패했으면 한 번 더
-                got = self._ask("\n\n".join(parts), ids)
-            for j in batch:
-                lines[j].ko = got.get(j + 1, "")
+            self._translate_batch(lines, list(range(i, end)))
             if progress:
-                progress("translate", min(1.0, (batch[-1] + 1) / n), lines[batch[-1]].ko)
+                progress("translate", min(1.0, end / n), lines[end - 1].ko)
+
+    def _translate_batch(self, lines, batch, depth=0):
+        """연속된 줄 묶음 하나. 통째로 실패하면 반으로 나눠 다시 (일시적 오류·형식 오류 대비).
+        Claude 가 내용을 이유로 거절하면 나누지 않고 일본어로 둔다."""
+        n = len(lines)
+        i, end = batch[0], batch[-1] + 1
+        parts = []
+        # 영상 제목은 보내지 않는다 (사용자 요청: 이 컴퓨터 밖으로는 번역할 대사만)
+        before = range(max(0, i - self.CONTEXT_BEFORE), i)
+        if before:
+            parts.append("앞 장면 (참고용, 번역하지 마세요):\n" + "\n".join(
+                f"{lines[j].ja}  →  {lines[j].ko}" for j in before))
+        parts.append("번역할 줄:\n" + "\n".join(f"{j + 1}. {lines[j].ja}" for j in batch))
+        after = range(end, min(n, end + self.CONTEXT_AFTER))
+        if after:
+            parts.append("뒤 장면 (참고용, 번역하지 마세요):\n" + "\n".join(lines[j].ja for j in after))
+        parts.append(f"{batch[0] + 1}번부터 {batch[-1] + 1}번까지 {len(batch)}줄을 모두 번역하세요.")
+        ids = {j + 1 for j in batch}
+        got = self._ask("\n\n".join(parts), ids)
+        missing = ids - set(got)
+        if missing and len(missing) < len(ids):       # 몇 줄 빠졌으면 그 줄만 다시
+            retry = "\n".join(f"{j}. {lines[j - 1].ja}" for j in sorted(missing))
+            got.update(self._ask("번역할 줄:\n" + retry, missing))
+        elif missing and self.last_fail != "refusal":  # 통째로 실패 → 한 번 더, 그래도 안 되면 반씩
+            got = self._ask("\n\n".join(parts), ids)
+            if not got and len(batch) > 5 and depth < 2 and self.last_fail != "refusal":
+                h = len(batch) // 2
+                self._translate_batch(lines, batch[:h], depth + 1)
+                self._translate_batch(lines, batch[h:], depth + 1)
+                return
+        for j in batch:
+            if got.get(j + 1):
+                lines[j].ko = got[j + 1]
+        left = sum(1 for j in batch if not (lines[j].ko or "").strip())
+        if left:
+            self.failed += left
+            why = self.last_fail or "missing"
+            self.fail_reasons[why] = self.fail_reasons.get(why, 0) + left
 
 
 def find_claude_cli():
@@ -590,7 +632,11 @@ class ClaudeSubTranslator(ClaudeTranslator):
             try:
                 data = json.loads(d.get("result") or "")
             except ValueError:
-                return {}
+                data = None
+        if not isinstance(data, dict):
+            self.last_fail = "refusal" if d.get("stop_reason") == "refusal" else "format"
+            return {}
+        self.last_fail = ""
         return {int(x["n"]): str(x["ko"]).strip() for x in data.get("lines", []) if int(x["n"]) in ids}
 
 

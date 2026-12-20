@@ -35,6 +35,17 @@ CLAIM_PAGE = """<!doctype html><html lang="ko"><meta charset="utf-8"><title>자�
 SERVER_VERSION = "1"
 
 
+def missing_warn(tr):
+    """번역 못 한 줄이 있으면 알기 쉬운 말로 (목록의 [번역] 으로 다시 채울 수 있음)."""
+    n = getattr(tr, "failed", 0)
+    if not n:
+        return ""
+    why = getattr(tr, "fail_reasons", {})
+    if why.get("refusal"):
+        return f"{n}줄은 Claude 가 번역을 거절해서 일본어로 남았어요"
+    return f"{n}줄은 번역이 안 돼서 일본어로 남았어요. 목록에서 [번역] 을 누르면 그 줄만 다시 해요"
+
+
 def key_file(store_dir, key):
     return Path(store_dir) / (hashlib.sha1(key.encode("utf-8")).hexdigest()[:20] + ".json")
 
@@ -237,6 +248,7 @@ class WebSubServer:
                 try:
                     tr.translate(lines, tprog, sess.cancel)
                     translated = True
+                    warn = missing_warn(tr)
                 except engine.TranslateError as e:      # 번역이 안 돼도 받아쓴 자막(과 번역된 앞부분)은 남긴다
                     warn = str(e)
             self.save_subs(sess, lines, translated)
@@ -331,6 +343,7 @@ class WebSubServer:
                 try:
                     tr.translate(lines, tprog, job.cancel)
                     job.translated = True
+                    warn = missing_warn(tr)
                 except engine.TranslateError as e:
                     warn = str(e)
             self.save_subs(job, lines, job.translated)

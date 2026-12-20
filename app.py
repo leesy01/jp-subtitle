@@ -289,7 +289,8 @@ def load_web_items():
         out.append({"web": True, "id": "web-" + p.stem, "path": str(p), "url": d.get("url", ""),
                     "title": d.get("title") or d.get("url") or "크롬 영상", "duration": d.get("duration", 0),
                     "translated": d.get("translated", False), "partial": d.get("partial", False),
-                    "nlines": len(d.get("lines", [])), "created": d.get("created", p.stat().st_mtime)})
+                    "nlines": len(d.get("lines", [])), "created": d.get("created", p.stat().st_mtime),
+                    "missing": sum(1 for l in d.get("lines", []) if not (l.get("ko") or "").strip())})
     return out
 
 
@@ -890,15 +891,22 @@ class App:
             bkw = dict(height=30, font=f(11), fg_color=C["btn"], hover_color=C["btn_h"])
             if h.get("web"):        # 크롬으로 만든 자막: 영상은 사이트에 있음 → 주소로 열기
                 lang = "번역 중" if h.get("partial") else lang
+                part_miss = h.get("translated") and not h.get("partial") and h.get("missing")
+                if part_miss:
+                    lang = f"한국어 ({h['missing']}줄은 일본어)"
                 site = re.sub(r"^https?://(www\.)?", "", h["url"]).split("/")[0] or "크롬"
                 ctk.CTkLabel(left, text=f"{fmt_dur(h.get('duration'))} · 크롬 ({elide(site, 22)}) · {when} · {lang}",
-                             font=f(11), text_color=C["sub"] if h.get("translated") else C["warn"],
+                             font=f(11), text_color=C["sub"] if h.get("translated") and not part_miss else C["warn"],
                              anchor="w").pack(fill="x")
                 ctk.CTkButton(row, text="삭제", width=44, height=30, font=f(11), fg_color=C["btn"],
                               hover_color="#5a2a2a", text_color="#f0a0a0",
                               command=lambda it=h: self.confirm_delete(it)).pack(side="right", padx=(4, 0))
                 ctk.CTkButton(row, text="▶ 열기", width=64, command=lambda u=h["url"]: self.open_url(u),
                               state="normal" if h["url"] else "disabled", **bkw).pack(side="right", padx=(4, 0))
+                if not h.get("partial") and h.get("missing") and has_key:     # 빠진 줄만 다시 번역
+                    ctk.CTkButton(row, text="번역", width=48, fg_color=C["accent"], hover_color=C["accent_h"],
+                                  height=30, font=f(11),
+                                  command=lambda it=h: self.translate_web(it)).pack(side="right", padx=(4, 0))
                 ctk.CTkFrame(self.list, fg_color=C["line"], height=1).pack(fill="x", padx=4)
                 continue
             drive = os.path.splitdrive(h["video_path"])[0]
@@ -975,6 +983,43 @@ class App:
         self.refresh_list()
         self.refresh_drive()        # 남은 용량 다시
         return left
+
+    def translate_web(self, item):
+        if self.busy:
+            return
+        self.local_job = self.auto_job = False
+        self.run_worker(lambda cancel: self.work_translate_web(item, cancel), elide(item["title"], 46))
+
+    def work_translate_web(self, item, cancel):
+        """크롬으로 만든 자막에서 한국어가 빠진 줄만 다시 번역해 같은 파일에 저장."""
+        tr = self.translator()
+        if tr is None:
+            raise RuntimeError("번역 방법이 설정돼 있지 않아요. ⚙ 설정에서 골라 주세요.")
+        with open(item["path"], encoding="utf-8") as fh:
+            d = json.load(fh)
+        lines = [engine.Line(l["s"], l["e"], l["ja"], l.get("ko", "")) for l in d["lines"]]
+
+        def prog(stage, p, msg):
+            self.q.put(("progress", (stage, p, msg, item["title"])))
+        tr.translate(lines, prog, cancel, only_missing=True)
+        d["lines"] = [{"s": l.start, "e": l.end, "ja": l.ja, "ko": l.ko} for l in lines]
+        d["translated"] = True
+        tmp = item["path"] + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(d, fh, ensure_ascii=False)
+        os.replace(tmp, item["path"])
+        self.q.put(("web_translated", {"left": getattr(tr, "failed", 0), "reasons": getattr(tr, "fail_reasons", {})}))
+
+    def on_web_translated(self, d):
+        self.refresh_list()
+        self.bar.set(1)
+        self.set_steps("done")
+        if not d["left"]:
+            self.set_progress_text("✔ 빠진 줄을 모두 한국어로 채웠어요. 페이지를 새로 고침하면 반영돼요.", C["ok"])
+        elif d["reasons"].get("refusal"):
+            self.set_progress_text(f"{d['left']}줄은 Claude 가 번역을 거절해서 일본어로 남았어요.", C["warn"])
+        else:
+            self.set_progress_text(f"{d['left']}줄은 아직 번역이 안 됐어요. 잠시 뒤 [번역] 을 다시 눌러 주세요.", C["warn"])
 
     def translate_item(self, item):
         if self.busy:
