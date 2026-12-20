@@ -1,25 +1,46 @@
 {
   "manifest_version": 3,
   "name": "자막 메이커",
-  "version": "1.0.0",
-  "description": "브라우저에서 보는 일본어 영상을 미리 들어 한국어 자막을 띄워 줍니다 (자막 메이커 앱 필요).",
-  "icons": { "16": "icon16.png", "48": "icon48.png", "128": "icon128.png" },
-  "background": { "service_worker": "bg.js" },
-  "host_permissions": ["http://127.0.0.1:47321/*"],
+  "version": "1.1.0",
+  "description": "브라우저에서 보는 일본어 영상을 미리 들어 한국어 자막을 띄워 줍니다. 앱에 주소만 넣으면 알아서 나눠 들어요 (자막 메이커 앱 필요).",
+  "icons": {
+    "16": "icon16.png",
+    "48": "icon48.png",
+    "128": "icon128.png"
+  },
+  "background": {
+    "service_worker": "bg.js"
+  },
+  "host_permissions": [
+    "http://127.0.0.1:47321/*"
+  ],
   "content_scripts": [
     {
-      "matches": ["<all_urls>"],
+      "matches": [
+        "<all_urls>"
+      ],
       "all_frames": true,
-      "js": ["page.js"],
+      "js": [
+        "page.js"
+      ],
       "run_at": "document_start",
       "world": "MAIN"
     },
     {
-      "matches": ["<all_urls>"],
+      "matches": [
+        "<all_urls>"
+      ],
       "all_frames": true,
-      "js": ["content.js"],
-      "css": ["content.css"],
+      "js": [
+        "content.js"
+      ],
+      "css": [
+        "content.css"
+      ],
       "run_at": "document_idle"
     }
+  ],
+  "permissions": [
+    "storage"
   ]
 }

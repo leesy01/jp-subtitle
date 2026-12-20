@@ -241,6 +241,39 @@ def drive_free(letter):
         return 0
 
 
+def find_chrome():
+    """크롬 실행 파일 (레지스트리 App Paths → 흔한 설치 위치)."""
+    import winreg
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        try:
+            with winreg.OpenKey(hive, r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe") as k:
+                p = winreg.QueryValue(k, None)
+                if p and os.path.exists(p.strip('"')):
+                    return p.strip('"')
+        except OSError:
+            pass
+    for base in (os.environ.get("ProgramFiles", ""), os.environ.get("ProgramFiles(x86)", ""),
+                 os.environ.get("LOCALAPPDATA", "")):
+        p = os.path.join(base, "Google", "Chrome", "Application", "chrome.exe")
+        if base and os.path.exists(p):
+            return p
+    return None
+
+
+def open_in_chrome(url):
+    """크롬으로 주소 열기. 크롬이 없으면 False."""
+    import subprocess
+    chrome = find_chrome()
+    if not chrome:
+        return False
+    subprocess.Popen([chrome, url])
+    return True
+
+
+def is_youtube(url):
+    return bool(re.search(r"(^|\.)(youtube\.com|youtu\.be)/", re.sub(r"^https?://", "", url)))
+
+
 def item_files(item):
     """목록 한 줄에 딸린, 지워도 되는 파일들. 내 컴퓨터 영상으로 만든 건 자막만 (원래 영상은 절대 안 지움)."""
     paths = (item.get("srt_path"),) if item.get("local") else (item.get("video_path"), item.get("srt_path"))
@@ -269,6 +302,7 @@ class App:
         self.started_at = 0.0
         self.pending = []           # 기다리는 영상 파일들 (여러 개 넣었을 때 하나씩)
         self.local_job = False
+        self.auto_job = False       # 크롬에서 알아서 나눠 듣는 중
 
         r = self.root = Root(fg_color=C["bg"])
         r.title(APP_NAME)
@@ -422,6 +456,7 @@ class App:
         path = self.pending.pop(0)
         job = engine.Job(url="", out_dir=os.path.dirname(path), video_path=path)
         self.local_job = True
+        self.auto_job = False
         self.run_worker(lambda cancel: self.work_file(job, cancel), elide(os.path.basename(path), 46))
 
     def on_focus(self, _e=None):
@@ -529,6 +564,7 @@ class App:
             return
         job = engine.Job(url=url, out_dir=self.cfg["out_dir"])
         self.local_job = False
+        self.auto_job = False
         self.run_worker(lambda cancel: self.work_new(job, cancel), "영상 정보를 확인하고 있어요…")
 
     def run_worker(self, fn, title):
@@ -561,10 +597,61 @@ class App:
     def work_new(self, job, cancel):
         def prog(stage, p, msg):
             self.q.put(("progress", (stage, p, msg, job.title)))
-        engine.run_job(job, translator=self.translator(), srt_mode=self.cfg["srt_mode"],
-                       progress=prog, cancel=cancel)
+        try:
+            engine.run_job(job, translator=self.translator(), srt_mode=self.cfg["srt_mode"],
+                           progress=prog, cancel=cancel)
+        except (engine.Cancelled, engine.TranslateError):
+            raise
+        except Exception:
+            # 받을 수 없는 사이트(유튜브 말고) → 크롬에서 알아서 나눠 듣기로
+            if job.lines or is_youtube(job.url) or cancel.is_set():
+                raise
+            return self.work_auto(job.url, cancel)
         save_lines(job.video_id or str(int(job.created)), job.lines)
         self.q.put(("done", job))
+
+    def work_auto(self, url, cancel):
+        """주소를 크롬에 넘겨 최소화된 창에서 여러 구간으로 나눠 동시에 듣게 하고, 다 되면 자막 완성."""
+        self.q.put(("mode", "auto"))
+        job = self.web.create_auto(url)
+        if not open_in_chrome(self.web.claim_url(job)):
+            self.web.cancel_auto(job, "error", "")
+            raise RuntimeError("크롬을 찾지 못했어요. 이 사이트는 크롬에서 영상을 열고 [자막 만들기]를 눌러 주세요.")
+        title = elide(re.sub(r"^https?://(www\.)?", "", url), 40)
+        t0 = time.time()
+        listen_t0 = None
+        while True:
+            if cancel.is_set():
+                self.web.cancel_auto(job)
+                raise engine.Cancelled()
+            st = job.status
+            if st == "waiting":
+                if time.time() - t0 > 30:
+                    self.web.cancel_auto(job, "error", "")
+                    raise RuntimeError("크롬의 자막 메이커 확장 프로그램이 응답하지 않아요. chrome://extensions 에서 "
+                                       "자막 메이커를 켜고 새로 고침(↻)을 한 번 눌러 주세요.")
+                self.q.put(("progress", ("audio", 0, "크롬에 넘기는 중…", title)))
+            elif st == "probing":
+                self.q.put(("progress", ("audio", 0, "크롬에서 영상을 찾는 중…", title)))
+            elif st == "listening":
+                title = job.title or title
+                p = job.progress
+                listen_t0 = listen_t0 or time.time()
+                el = time.time() - listen_t0
+                left = f" · 약 {max(1, int(el / p * (1 - p) / 60 + 0.5))}분 남음" if p > 0.03 else ""
+                self.q.put(("progress", ("audio", p, f"크롬에서 {len(job.segs)}곳 나눠 듣는 중 {int(p * 100)}%{left}",
+                                         title)))
+            elif st in ("queued", "asr"):
+                self.q.put(("progress", ("asr", job.progress, job.message or "받아쓰기 준비 중…", title)))
+            elif st == "translate":
+                self.q.put(("progress", ("translate", job.progress, "번역 중…", title)))
+            elif st == "ready":
+                self.q.put(("auto_done", {"url": url, "lines": job.nlines, "translated": job.translated,
+                                          "warn": job.message, "title": title}))
+                return
+            elif st in ("error", "cancelled"):
+                raise RuntimeError(job.message or "크롬에서 듣지 못했어요.")
+            time.sleep(0.5)
 
     def work_file(self, job, cancel):
         def prog(stage, p, msg):
@@ -611,6 +698,8 @@ class App:
             name = STAGES[k][0]
             if self.local_job:      # 내 영상: 받을 게 없음
                 name = {"audio": "소리 꺼내기", "video": "자막 저장"}.get(k, name)
+            elif self.auto_job:     # 크롬에서 나눠 듣기
+                name = {"audio": "크롬에서 듣기", "video": "자막 저장"}.get(k, name)
             lb.configure(text=name, width=80)
             if i < idx:
                 lb.configure(fg_color="#24382c", text_color=C["ok"])
@@ -631,11 +720,17 @@ class App:
             pass
         self.root.after(100, self.poll)
 
+    def on_mode(self, mode):
+        self.auto_job = mode == "auto"
+        self.set_steps("audio")
+
     def on_progress(self, data):
         stage, p, msg, title = data
         if title:
             self.p_title.configure(text=elide(title, 46))
         _name, a, b = STAGES.get(stage, ("", 0, 0))
+        if self.auto_job:       # 듣기가 대부분의 시간
+            a, b = {"audio": (0.0, 0.8), "asr": (0.8, 0.9), "translate": (0.9, 1.0)}.get(stage, (a, b))
         self.bar.set(a + (b - a) * p)
         self.set_steps(stage)
         el = int(time.time() - self.started_at)
@@ -643,6 +738,8 @@ class App:
             self.set_progress_text(f"받아쓰기 {int(p * 100)}%  ·  {el}초\n「{elide(msg, 60)}」")
         elif stage == "translate" and msg and p > 0:
             self.set_progress_text(f"번역 {int(p * 100)}%  ·  {el}초\n「{elide(msg, 60)}」")
+        elif stage == "audio" and self.auto_job:
+            self.set_progress_text(f"{msg}  ·  {el // 60}분 {el % 60}초\n최소화된 크롬 창에서 듣고 있어요. 다른 걸 하셔도 돼요.")
         elif stage == "audio" and self.local_job:
             self.set_progress_text(f"영상에서 소리를 꺼내는 중…  ·  {el}초")
         elif stage == "audio":
@@ -671,6 +768,22 @@ class App:
             self.url.delete(0, "end")
         if self.cfg["auto_open"] and not self.pending:      # 여러 개면 다 끝난 뒤에 직접 고르게
             self.play(job.video_path)
+
+    def on_auto_done(self, d):
+        self.bar.set(1)
+        self.set_steps("done")
+        el = int(time.time() - self.started_at)
+        what = "한국어 자막" if d["translated"] else "일본어 자막"
+        extra = f"\n(번역 실패: {d['warn']})" if d.get("warn") else ""
+        self.set_progress_text(f"✔ {what} 완성 ({d['lines']}줄, {el // 60}분 {el % 60}초 걸림)\n"
+                               f"크롬에서 그 페이지를 열고 재생하면 자막이 나와요{extra}", C["ok"])
+        self.url.delete(0, "end")
+        if self.cfg["auto_open"]:
+            try:
+                if not open_in_chrome(d["url"]):
+                    os.startfile(d["url"])
+            except Exception:
+                log_error("auto open")
 
     def on_translated(self, item):
         item["translated"] = True

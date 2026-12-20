@@ -9,6 +9,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import subprocess
 import tempfile
 import threading
@@ -23,11 +24,61 @@ import numpy as np
 import engine
 
 PORT = 47321
+
+CLAIM_PAGE = """<!doctype html><html lang="ko"><meta charset="utf-8"><title>자막 메이커</title>
+<body style="background:#16181d;color:#e8e8e8;font-family:'Malgun Gothic',sans-serif;padding:40px;line-height:1.7">
+<h2>자막 메이커</h2><p id="m">크롬 확장 프로그램에 넘기는 중… 이 탭은 곧 저절로 닫혀요.</p>
+<script>setTimeout(function(){document.getElementById('m').innerHTML=
+'크롬 확장 프로그램이 응답하지 않아요.<br>chrome://extensions 에서 <b>자막 메이커</b>가 켜져 있는지 확인하고, '+
+'새로 고침(↻) 버튼을 한 번 눌러 주세요. 이 탭은 닫아도 돼요.';},15000);</script>
+<!-- job {ID} --></body></html>"""
 SERVER_VERSION = "1"
 
 
 def key_file(store_dir, key):
     return Path(store_dir) / (hashlib.sha1(key.encode("utf-8")).hexdigest()[:20] + ".json")
+
+
+OVERLAP = 6.0      # 나눠 들을 때 다음 구간과 겹쳐 듣는 영상 시간(초) — 경계에 걸친 문장도 온전히 받게
+
+
+class AutoJob:
+    """앱이 주소만 받아 크롬에서 알아서 듣게 하는 작업. 확장 프로그램이 최소화된 창에서
+    영상을 여러 구간으로 나눠 동시에 듣고(각 구간 = Session), 다 모이면 한 번에 받아쓰기·번역한다."""
+
+    def __init__(self, url, parts=0):
+        self.id = uuid.uuid4().hex[:12]
+        self.url = url
+        self.force_parts = int(parts or 0)      # 0 = 길이 보고 알아서 (시험용으로만 고정)
+        self.status = "waiting"     # waiting → probing → listening → queued → asr → translate → ready / error / cancelled
+        self.claimed = False
+        self.key = ""
+        self.title = ""
+        self.duration = 0.0
+        self.segs = []              # [(시작, 끝), ...] 영상 시간
+        self.parts = {}             # 구간 번호 → Session
+        self.progress = 0.0
+        self.message = ""
+        self.nlines = 0
+        self.translated = False
+        self.cancel = threading.Event()
+        self.created = self.touched = time.time()
+
+    def listen_progress(self):
+        if not self.segs:
+            return 0.0
+        tot = 0.0
+        for k, (s, e) in enumerate(self.segs):
+            sess = self.parts.get(k)
+            if sess is None:
+                continue
+            if sess.status != "capturing":
+                tot += 1.0
+            elif sess.pairs:
+                s0 = s - OVERLAP if k > 0 else s
+                end = e + (OVERLAP if k < len(self.segs) - 1 else 0)
+                tot += min(1.0, max(0.0, (sess.pairs[-1][1] - s0) / max(1.0, end - s0)))
+        return tot / len(self.segs)
 
 
 class Session:
@@ -47,6 +98,8 @@ class Session:
         self.cancel = threading.Event()
         self.lock = threading.Lock()
         self.touched = time.time()
+        self.job = None                 # 나눠 듣기면 AutoJob 과 구간 번호
+        self.part = -1
 
     def add(self, pcm_bytes, pairs):
         with self.lock:
@@ -78,6 +131,7 @@ class WebSubServer:
         self.get_srt_mode = get_srt_mode
         self.notify = notify or (lambda *a: None)
         self.sessions = {}
+        self.jobs = {}                  # AutoJob
         self.httpd = None
         self.error = None
 
@@ -100,6 +154,54 @@ class WebSubServer:
         os.replace(tmp, p)
 
     # ---------- 처리
+    def listen_to_lines(self, sess, prog):
+        """들은 소리 → 받아쓰기 → 영상 시간 기준 줄. ASR_LOCK 안에서 부른다."""
+        pairs = np.array(sess.pairs, dtype=np.float64)
+        if len(pairs) < 2:
+            raise RuntimeError("들은 소리가 너무 짧아요.")
+        # 실제 배속 (사이트가 2배속을 막았을 수도 있으니 잰 값으로)
+        dv = np.diff(pairs[:, 1])
+        ds = np.diff(pairs[:, 0]) / sess.sample_rate
+        ok = (dv > 0) & (ds > 0)
+        ok[ok] &= (dv[ok] / ds[ok] > 0.4) & (dv[ok] / ds[ok] < 5)     # 멈춤·건너뛰기 구간은 빼고
+        # 전체 평균으로 (소리 조각이 작으면 조각마다 잰 값이 들쭉날쭉해서 중앙값이 3%쯤 틀어짐)
+        rate = float(dv[ok].sum() / ds[ok].sum()) if ok.any() else 1.0
+        rate = min(4.0, max(0.5, rate))
+        stretch = rate > 1.15
+        # 원래 속도로 되돌려 16kHz 로 (2배속 그대로 일치율 90% → 되돌리면 95%)
+        af = []
+        if stretch:
+            r = rate
+            while r > 2.0:
+                af.append("atempo=0.5")
+                r /= 2.0
+            af.append(f"atempo={1.0 / r:.5f}")
+        cmd = [engine.FFMPEG, "-v", "error", "-f", "s16le", "-ar", str(sess.sample_rate), "-ac", "1",
+               "-i", sess.pcm_path]
+        if af:
+            cmd += ["-af", ",".join(af)]
+        cmd += ["-ac", "1", "-ar", str(engine.SAMPLE_RATE), "-f", "f32le", "-"]
+        raw = subprocess.run(cmd, capture_output=True, check=True,
+                             creationflags=engine.CREATE_NO_WINDOW).stdout
+        audio = np.frombuffer(raw, np.float32)
+        factor = rate if stretch else 1.0     # 늘린 소리 1초 = 들은 소리 1/rate 초
+        # 제목은 일본어일 때만 받아쓰기 힌트로 (한국어가 섞이면 받아쓰기가 한국어 쪽으로 끌려감)
+        title = sess.title.removesuffix(" - YouTube")
+        hint = title if re.search(r"[\u3040-\u30ff\u4e00-\u9fff]", title) and not re.search(r"[\uac00-\ud7a3]", title) else ""
+        lines = engine.transcribe(audio, hint=hint, progress=prog, cancel=sess.cancel)
+
+        # 소리 시간 → 영상 시간
+        def to_video(t):
+            sample = t / factor * sess.sample_rate
+            return float(np.interp(sample, pairs[:, 0], pairs[:, 1]))
+        mapped = []
+        for l in lines:
+            s, e = to_video(l.start), to_video(l.end)
+            if e > s:
+                mapped.append(engine.Line(round(s, 2), round(e, 2), l.ja))
+        mapped.sort(key=lambda l: l.start)
+        return mapped
+
     def process(self, sess):
         try:
             with engine.ASR_LOCK:
@@ -107,53 +209,14 @@ class WebSubServer:
                     raise engine.Cancelled()
                 sess.status, sess.progress, sess.message = "asr", 0.0, "받아쓰기 준비 중…"
                 self.notify("web", {"title": sess.title, "stage": "asr", "p": 0})
-                pairs = np.array(sess.pairs, dtype=np.float64)
-                if len(pairs) < 2:
-                    raise RuntimeError("들은 소리가 너무 짧아요.")
-                # 실제 배속 (사이트가 2배속을 막았을 수도 있으니 잰 값으로)
-                dv = np.diff(pairs[:, 1])
-                ds = np.diff(pairs[:, 0]) / sess.sample_rate
-                ok = (dv > 0) & (ds > 0)
-                rate = float(np.median(dv[ok] / ds[ok])) if ok.any() else 1.0
-                rate = min(4.0, max(0.5, rate))
-                stretch = rate > 1.15
-                # 원래 속도로 되돌려 16kHz 로 (2배속 그대로 일치율 90% → 되돌리면 95%)
-                af = []
-                if stretch:
-                    r = rate
-                    while r > 2.0:
-                        af.append("atempo=0.5")
-                        r /= 2.0
-                    af.append(f"atempo={1.0 / r:.5f}")
-                cmd = [engine.FFMPEG, "-v", "error", "-f", "s16le", "-ar", str(sess.sample_rate), "-ac", "1",
-                       "-i", sess.pcm_path]
-                if af:
-                    cmd += ["-af", ",".join(af)]
-                cmd += ["-ac", "1", "-ar", str(engine.SAMPLE_RATE), "-f", "f32le", "-"]
-                raw = subprocess.run(cmd, capture_output=True, check=True,
-                                     creationflags=engine.CREATE_NO_WINDOW).stdout
-                audio = np.frombuffer(raw, np.float32)
-                factor = rate if stretch else 1.0     # 늘린 소리 1초 = 들은 소리 1/rate 초
 
                 def prog(stage, p, msg):
                     sess.progress, sess.message = p, msg
                     self.notify("web", {"title": sess.title, "stage": stage, "p": p, "msg": msg})
-
                 try:
-                    lines = engine.transcribe(audio, hint=sess.title, progress=prog, cancel=sess.cancel)
+                    mapped = self.listen_to_lines(sess, prog)
                 finally:
                     engine.unload_model()
-
-            # 소리 시간 → 영상 시간
-            def to_video(t):
-                sample = t / factor * sess.sample_rate
-                return float(np.interp(sample, pairs[:, 0], pairs[:, 1]))
-            mapped = []
-            for l in lines:
-                s, e = to_video(l.start), to_video(l.end)
-                if e > s:
-                    mapped.append(engine.Line(round(s, 2), round(e, 2), l.ja))
-            mapped.sort(key=lambda l: l.start)
             lines = engine.tidy_lines(mapped)
             if not lines:
                 raise RuntimeError("말소리를 찾지 못했어요.")
@@ -188,8 +251,137 @@ class WebSubServer:
         finally:
             sess.cleanup()
 
+    # ---------- 나눠 듣기 (주소만 주면 크롬이 알아서)
+    def create_auto(self, url, parts=0):
+        job = AutoJob(url, parts)
+        self.jobs[job.id] = job
+        return job
+
+    def claim_url(self, job):
+        return f"http://127.0.0.1:{PORT}/auto/{job.id}"
+
+    def cancel_auto(self, job, status="cancelled", message="취소했어요."):
+        job.cancel.set()
+        if job.status not in ("ready", "error", "cancelled"):
+            job.status, job.message = status, message
+        for sess in job.parts.values():
+            sess.cancel.set()
+            if sess.status == "capturing":
+                sess.status = "cancelled"
+                sess.cleanup()
+
+    @staticmethod
+    def merge_parts(job, part_lines):
+        """구간마다 받아쓴 줄을 하나로. 이웃한 두 구간은 경계 앞뒤 OVERLAP 초를 둘 다 들었으니,
+        그 사이에서 '두 쪽 모두 말이 없는 틈'을 찾아 거기서 자른다 (문장이 반으로 잘리지 않게)."""
+        n = len(job.segs)
+        parts = [sorted(part_lines.get(k, []), key=lambda l: l.start) for k in range(n)]
+
+        tol = 0.35      # 두 구간의 시간이 조금 어긋나도 같은 틈으로 봄
+
+        def inside(t, lines):
+            return any(l.start + tol < t < l.end - tol for l in lines)
+
+        cuts = []
+        for k in range(1, n):
+            b = job.segs[k][0]
+            A, B = parts[k - 1], parts[k]
+            lo, hi = b - OVERLAP + 0.5, b + OVERLAP - 0.5
+            cands = [l.end + 0.02 for l in A] + [l.start - 0.02 for l in B]
+            cands = [c for c in cands if lo <= c <= hi and not inside(c, A) and not inside(c, B)]
+            cuts.append(min(cands, key=lambda c: abs(c - b)) if cands else b)
+        out = []
+        for k in range(n):
+            a = cuts[k - 1] if k > 0 else float("-inf")
+            z = cuts[k] if k < n - 1 else float("inf")
+            for l in parts[k]:
+                if a - tol <= l.start < z - (tol if k < n - 1 else 0) and not (out and l.start < out[-1].end - tol):
+                    out.append(l)
+        return out
+
+    def process_auto(self, job):
+        try:
+            part_lines = {}
+            with engine.ASR_LOCK:
+                if job.cancel.is_set():
+                    raise engine.Cancelled()
+                job.status, job.progress, job.message = "asr", 0.0, "받아쓰기 준비 중…"
+                n = len(job.segs)
+                try:
+                    for k in range(n):
+                        sess = job.parts[k]
+
+                        def prog(stage, p, msg, k=k):
+                            job.progress, job.message = (k + p) / n, msg
+                        part_lines[k] = self.listen_to_lines(sess, prog)
+                finally:
+                    engine.unload_model()
+            lines = engine.tidy_lines(self.merge_parts(job, part_lines))
+            if not lines:
+                raise RuntimeError("말소리를 찾지 못했어요.")
+            tr = self.get_translator()
+            warn = ""
+            if tr is not None:
+                self.save_subs(job, lines, False, partial=True)
+                job.status, job.progress, job.message = "translate", 0.0, "번역 중…"
+
+                def tprog(_st, p, _m):
+                    job.progress = p
+                    self.save_subs(job, lines, False, partial=True)
+                try:
+                    tr.translate(lines, tprog, job.cancel)
+                    job.translated = True
+                except engine.TranslateError as e:
+                    warn = str(e)
+            self.save_subs(job, lines, job.translated)
+            job.nlines = len(lines)
+            job.message = warn
+            job.status, job.progress = "ready", 1.0
+        except engine.Cancelled:
+            job.status, job.message = "cancelled", "취소했어요."
+        except Exception as e:      # noqa: BLE001
+            job.status, job.message = "error", str(e) or e.__class__.__name__
+        finally:
+            for sess in job.parts.values():
+                sess.cleanup()
+
+    def handle_auto(self, method, path, query, body):
+        if path.startswith("/auto/") and path.count("/") == 2 and method == "GET" and path != "/auto/status" \
+                and path != "/auto/info":
+            jid = path.split("/")[2]
+            return ("html", CLAIM_PAGE.replace("{ID}", jid))
+        jid = body.get("id") if method == "POST" else query.get("id", [""])[0]
+        job = self.jobs.get(jid)
+        if not job:
+            return {"ok": False, "error": "no job"}
+        job.touched = time.time()
+        if path == "/auto/info":
+            if job.claimed or job.status != "waiting":
+                return {"ok": False, "error": "taken"}
+            job.claimed = True
+            job.status = "probing"
+            return {"ok": True, "url": job.url, "parts": job.force_parts}
+        if path == "/auto/plan" and method == "POST":
+            if job.status != "probing":
+                return {"ok": False, "error": job.status}
+            job.key = body.get("key", "")
+            job.title = body.get("title", "") or job.title
+            job.duration = float(body.get("duration") or 0)
+            job.segs = [(float(a), float(b)) for a, b in body.get("segs", [])]
+            job.status = "listening"
+            return {"ok": True}
+        if path == "/auto/fail" and method == "POST":
+            if job.status in ("waiting", "probing", "listening"):
+                self.cancel_auto(job, "error", body.get("msg") or "크롬에서 듣지 못했어요.")
+            return {"ok": True}
+        if path == "/auto/status":
+            return {"status": job.status, "progress": round(job.progress, 3), "message": job.message}
+        return None
+
     # ---------- HTTP
     def handle(self, method, path, query, body):
+        if path.startswith("/auto/"):
+            return self.handle_auto(method, path, query, body)
         if path == "/ping":
             return {"app": "jp-subtitle", "version": SERVER_VERSION}
         if path == "/subs":
@@ -202,27 +394,52 @@ class WebSubServer:
                     "mode": mode,
                     "lines": d["lines"]}
         if path == "/start" and method == "POST":
-            for s in list(self.sessions.values()):          # 같은 영상 예전 세션은 정리
-                if s.key == body.get("key") and s.status == "capturing":
+            for s in list(self.sessions.values()):          # 같은 영상 예전 세션은 정리 (나눠 듣기 구간끼리는 빼고)
+                if s.key == body.get("key") and s.status == "capturing" and not s.job and not body.get("auto"):
                     s.cancel.set()
                     s.status = "cancelled"
                     s.cleanup()
+            job = self.jobs.get(body.get("auto") or "")
+            if body.get("auto") and (not job or job.status != "listening"):
+                return {"error": "no job"}
             sess = Session(body.get("key", ""), body.get("title", ""), body.get("url", ""),
                            body.get("duration"), body.get("rate"), body.get("sampleRate"))
             self.sessions[sess.id] = sess
-            self.notify("web", {"title": sess.title, "stage": "listen", "p": 0})
+            if job:
+                k = int(body.get("part", 0))
+                old = job.parts.get(k)
+                if old and old.status == "capturing":      # 같은 구간을 다시 시작 (새로 고침 등)
+                    old.status = "cancelled"
+                    old.cleanup()
+                sess.job, sess.part = job, k
+                job.parts[k] = sess
+            else:
+                self.notify("web", {"title": sess.title, "stage": "listen", "p": 0})
             return {"id": sess.id}
         sess = self.sessions.get(body.get("id") if method == "POST" else query.get("id", [""])[0])
         if path == "/audio" and method == "POST":
             if not sess or sess.status != "capturing":
                 return {"ok": False, "error": "no session"}
+            if body.get("sr") and not sess.pairs:
+                sess.sample_rate = int(body["sr"])      # 소리를 받아 봐야 샘플레이트를 아는 경우
             sess.add(base64.b64decode(body.get("pcm", "")), body.get("pairs", []))
-            self.notify("web", {"title": sess.title, "stage": "listen", "p": sess.progress})
+            if sess.job:
+                sess.job.progress = sess.job.listen_progress()
+                sess.job.touched = time.time()
+            else:
+                self.notify("web", {"title": sess.title, "stage": "listen", "p": sess.progress})
             return {"ok": True, "seconds": sess.samples / sess.sample_rate}
         if path == "/finish" and method == "POST":
             if not sess:
                 return {"ok": False, "error": "no session"}
-            if sess.status == "capturing":
+            if sess.status == "capturing" and sess.job:
+                sess.status = "heard"
+                job = sess.job
+                if job.status == "listening" and len(job.segs) and \
+                        all(job.parts.get(k) is not None and job.parts[k].status == "heard" for k in range(len(job.segs))):
+                    job.status, job.progress = "queued", 0.0
+                    threading.Thread(target=self.process_auto, args=(job,), daemon=True).start()
+            elif sess.status == "capturing":
                 sess.status = "queued"
                 threading.Thread(target=self.process, args=(sess,), daemon=True).start()
             return {"ok": True}
@@ -279,6 +496,14 @@ class WebSubServer:
                     return self._send(500, {"error": str(e)})
                 if res is None:
                     return self._send(404, {"error": "not found"})
+                if isinstance(res, tuple) and res[0] == "html":
+                    data = res[1].encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
                 self._send(200, res)
 
             def do_GET(self):
@@ -301,6 +526,12 @@ class WebSubServer:
         while True:
             time.sleep(60)
             now = time.time()
+            for jid, j in list(self.jobs.items()):
+                # 듣는 중인데 2분 넘게 소리가 안 오면 (크롬을 닫았을 때 등) 실패로
+                if j.status in ("probing", "listening") and now - j.touched > 120:
+                    self.cancel_auto(j, "error", "크롬에서 듣던 창이 닫혔거나 멈췄어요.")
+                if j.status in ("ready", "error", "cancelled") and now - j.touched > 3600:
+                    self.jobs.pop(jid, None)
             for sid, s in list(self.sessions.items()):
                 if s.status == "capturing" and now - s.touched > 600:
                     s.status = "cancelled"

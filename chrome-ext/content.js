@@ -8,6 +8,16 @@
   const RATE = 2;                 // 미리 듣기 배속 (원래 속도로 되돌려 받아쓰면 1배속과 95% 일치)
   const MIN_W = 240, MIN_H = 135; // 이보다 작은 영상(광고·미리보기)엔 안 붙임
   const MIN_DUR = 20;
+  const OVERLAP = 6;              // 나눠 들을 때 다음 구간과 겹쳐 듣는 시간 (서버 OVERLAP 과 같게)
+
+  const msg = (m) =>
+    new Promise((res) => {
+      try {
+        chrome.runtime.sendMessage(m, (r) => res(chrome.runtime.lastError ? null : r));
+      } catch (e) {
+        res(null);
+      }
+    });
 
   const api = (method, path, body) =>
     new Promise((res) => {
@@ -282,7 +292,7 @@
       }
       const r = await api("POST", "/start", {
         key: this.key, title: document.title || "", url: location.href,
-        duration: v.duration, rate: RATE, sampleRate: this.ctx.sampleRate,
+        duration: v.duration, rate: RATE, sampleRate: this.sr || 0,
       });
       if (!r || !r.id) {
         this.closeAudio();
@@ -305,6 +315,7 @@
       } catch (e) {
         /* 사용자가 직접 재생하면 이어짐 */
       }
+      this.watchSettle();
       this.onEnded = () => { if (!this.inAd()) this.finish(); };
       v.addEventListener("ended", this.onEnded);
       // 그래도 멈추면 (다른 곳 클릭, 사이트가 멈춤 등) 바로 이어서 재생
@@ -351,7 +362,10 @@
         });
         if (!stream.getAudioTracks().length) throw new Error("이 영상에서 소리를 찾지 못했어요.");
       }
+      if (window.MediaStreamTrackProcessor) return this.openReader(stream);
+      if (this.auto) throw new Error("이 크롬은 너무 오래돼서 자동으로 들을 수 없어요. 크롬을 업데이트해 주세요.");
       const ctx = (this.ctx = new AudioContext());
+      this.sr = ctx.sampleRate;
       const proc = ctx.createScriptProcessor(4096, 1, 1);
       const mute = ctx.createGain();
       mute.gain.value = 0; // 들은 소리는 스피커로 안 내보냄
@@ -378,7 +392,48 @@
       if (ctx.state === "suspended") await ctx.resume().catch(() => {});
     }
 
+    // 영상 소리 통로에서 소리 조각을 바로 읽는다. AudioContext 와 달리 사람이 클릭하지 않아도 되고
+    // (자동으로 듣는 창), 영상 소리가 꺼져 있어도 소리가 그대로 온다.
+    openReader(stream) {
+      this.sr = 0;
+      this.readGen = (this.readGen || 0) + 1;
+      const attach = () => {
+        const tr = stream.getAudioTracks().filter((t) => t.readyState === "live").pop();
+        if (!tr || tr === this.curTrack) return;
+        this.curTrack = tr;
+        try { this.reader && this.reader.cancel(); } catch (e) {}
+        const rd = (this.reader = new MediaStreamTrackProcessor({ track: tr }).readable.getReader());
+        const gen = this.readGen;
+        (async () => {
+          try {
+            while (gen === this.readGen) {
+              const { value: a, done } = await rd.read();
+              if (done) break;
+              try {
+                if (!this.sr) this.sr = a.sampleRate;
+                if (a.sampleRate === this.sr && gen === this.readGen) {
+                  const buf = new Float32Array(a.numberOfFrames);
+                  a.copyTo(buf, { planeIndex: 0, format: "f32-planar" });
+                  this.onAudio(buf);
+                }
+              } finally {
+                a.close();
+              }
+            }
+          } catch (e) { /* 통로가 닫힘 */ }
+        })();
+      };
+      this.curTrack = null;
+      attach();
+      stream.addEventListener("addtrack", attach);
+      stream.addEventListener("removetrack", attach);
+      this.reattach = attach;
+    }
+
     closeAudio() {
+      this.readGen = (this.readGen || 0) + 1;
+      try { this.reader && this.reader.cancel(); } catch (e) {}
+      this.reader = null;
       try { for (const n of this.nodes || []) n.disconnect(); } catch (e) {}
       try { this.src && this.src.disconnect(); } catch (e) {}
       this.src = null;
@@ -390,7 +445,15 @@
 
     onAudio(data) {
       if (this.state !== "listening" || this.v.paused || this.v.seeking) return;
+      // 건너뛰기·재생 시작 직후 0.4초는 버림: 그 전 위치의 소리가 통로에 남아 있다가 새 위치 소리처럼 섞여 들어옴
+      if (performance.now() < (this.settleUntil || 0)) return;
       if (this.inAd()) { this.rateFixes = 0; return; } // 광고 소리는 안 모음, 배속도 안 건드림
+      if (this.auto) {
+        const t = this.v.currentTime, [, e] = this.auto.seg, s = this.partFrom();
+        // 맡은 구간 밖이면 (광고 뒤 처음으로 돌아감 등) 안 모으고 구간 시작으로
+        if (t < s - 1 || t > e + OVERLAP + 10) { this.seekPart(); return; }
+        if (!this.auto.last && t >= e + OVERLAP) { this.finish(); return; }
+      }
       if (!(this.tabMute && this.tabMute.ok) && !this.v.muted) this.v.muted = true; // 탭 음소거가 안 될 때만
       const c = new Float32Array(data);
       this.chunks.push(c);
@@ -400,7 +463,7 @@
       let peak = 0;
       for (let i = 0; i < c.length; i += 16) peak = Math.max(peak, Math.abs(c[i]));
       if (peak > 0.0005) this.heard = true;
-      if (this.chunkLen >= this.ctx.sampleRate) this.send(); // 1초마다
+      if (this.chunkLen >= (this.sr || 48000)) this.send(); // 1초마다
       // 플레이어가 배속을 되돌리면 다시
       if (this.v.playbackRate !== RATE && !this.rateGaveUp) {
         this.rateFixes = (this.rateFixes || 0) + 1;
@@ -417,7 +480,7 @@
       this.sending = true;
       const chunks = this.chunks, len = this.chunkLen, pairs = this.pairs;
       this.chunks = []; this.chunkLen = 0; this.pairs = [];
-      const r = await api("POST", "/audio", { id: this.sid, pcm: toInt16Base64(chunks, len), pairs });
+      const r = await api("POST", "/audio", { id: this.sid, pcm: toInt16Base64(chunks, len), pairs, sr: this.sr });
       this.sending = false;
       if (r && r.error && this.state === "listening") this.fail("자막 메이커 앱과 연결이 끊겼어요.");
     }
@@ -450,6 +513,7 @@
         return;
       }
       await api("POST", "/finish", { id: this.sid });
+      if (this.auto) { msg({ type: "autoPartDone" }); return; }
       this.poll();
     }
 
@@ -541,11 +605,81 @@
       this.renderCap();
     }
 
-    fail(msg) {
+    fail(text) {
       if (this.state === "listening") { this.closeAudio(); this.restore(); }
       this.state = "error";
-      this.errMsg = msg;
+      this.errMsg = text;
       this.render();
+      if (this.auto) msg({ type: "autoFail", msg: text });
+    }
+
+    // ---------- 나눠 듣기: 맡은 구간만 (최소화된 창, 클릭 없이)
+    async startPart(role) {
+      const v = this.v;
+      this.auto = role;
+      this.saved = { muted: true, rate: 1, time: 0 };
+      this.key = role.key;
+      this.chunks = []; this.chunkLen = 0; this.samples = 0; this.pairs = [];
+      this.sending = false; this.heard = false; this.seeks = [];
+      try {
+        await this.openAudio();
+      } catch (e) {
+        this.fail(e.message || "이 영상은 소리를 가져올 수 없어요.");
+        return;
+      }
+      const r = await api("POST", "/start", {
+        key: role.key, title: role.title, url: location.href, duration: role.duration,
+        rate: RATE, sampleRate: this.sr || 0, auto: role.job, part: role.part,
+      });
+      if (!r || !r.id) { this.closeAudio(); this.fail("자막 메이커 앱에 연결하지 못했어요."); return; }
+      this.sid = r.id;
+      this.mainDur = role.duration;
+      this.state = "listening";
+      this.startedAt = Date.now();
+      this.tabMute = { ok: false };       // 탭 소리는 확장 프로그램이 이미 꺼 둠 (되돌리지 않음)
+      document.documentElement.dataset.jpsubListening = "1";
+      v.muted = true;                     // 클릭 없이 재생하려면 영상 소리를 꺼야 함 (소리는 그래도 받아짐)
+      v.playbackRate = RATE;
+      this.seekPart(true);
+      v.play().catch(() => {});
+      this.watchSettle();
+      this.onEnded = () => { if (!this.inAd()) this.finish(); };
+      v.addEventListener("ended", this.onEnded);
+      this.resumes = [];
+      this.onPause = () => {
+        if (this.state !== "listening" || v.ended) return;
+        setTimeout(() => {
+          if (this.state !== "listening" || !v.paused || v.ended) return;
+          const now = Date.now();
+          this.resumes = this.resumes.filter((t) => now - t < 10000);
+          if (this.resumes.length >= 8) return;
+          this.resumes.push(now);
+          v.play().catch(() => {});
+        }, 300);
+      };
+      v.addEventListener("pause", this.onPause);
+    }
+
+    watchSettle() {
+      const v = this.v;
+      this.settleUntil = performance.now() + 400;
+      if (this.onSettle) return;
+      this.onSettle = () => { this.settleUntil = performance.now() + 400; };
+      for (const ev of ["seeking", "seeked", "playing"]) v.addEventListener(ev, this.onSettle);
+    }
+
+    seekPart(first) {
+      const now = Date.now();
+      this.seeks = (this.seeks || []).filter((t) => now - t < 3000);
+      if (!first && this.seeks.length) return;     // 3초에 한 번까지만
+      this.seeks.push(now);
+      try { this.v.currentTime = this.partFrom(); } catch (e) {}
+      if (this.v.playbackRate !== RATE) this.v.playbackRate = RATE;
+    }
+
+    // 첫 구간이 아니면 경계보다 조금 앞에서부터 듣는다 (앞 구간과 겹쳐서 문장이 안 잘리게)
+    partFrom() {
+      return this.auto.part > 0 ? Math.max(0, this.auto.seg[0] - OVERLAP) : 0;
     }
 
     tick() {
@@ -560,6 +694,11 @@
           prog: v.currentTime / d,
           a: { label: "중지", fn: () => this.stop() },
         });
+        if (this.auto && v.paused && !v.ended && Date.now() - (this.lastKick || 0) > 5000) {
+          this.lastKick = Date.now();
+          v.muted = true;
+          v.play().catch(() => {});
+        }
         if (this.inAd())
           this.tText.textContent = "광고 중 — 끝나면 이어서 들어요";
         else if (v.paused && !v.ended && Date.now() - this.startedAt > 3000)
@@ -590,6 +729,62 @@
       }
     }
   }, { passive: true, capture: true });
+
+  // ---------- 나눠 듣기 (앱이 주소를 주면 확장 프로그램이 연 최소화된 창)
+  async function autoMain() {
+    // 앱이 크롬에 연 넘겨받기 페이지 → 확장 프로그램이 작업을 맡음
+    if (location.host === "127.0.0.1:47321" && location.pathname.startsWith("/auto/")) {
+      if (window === top) msg({ type: "autoClaim", id: location.pathname.split("/")[2] });
+      return;
+    }
+    let role = await msg({ type: "autoRole" });
+    if (!role || !role.job) return;
+    document.documentElement.dataset.jpsubListening = "1";
+    if (window === top) msg({ type: "autoTitle", title: document.title || "" });
+    const reported = new Set();
+    const kicked = new Set();
+    const t0 = Date.now();
+    while (true) {
+      // 길이를 아직 모르는 영상은 소리 끈 채로 재생해 불러오게 (소리 끈 재생은 클릭 없이 됨)
+      for (const [v] of ctrls) {
+        if (!(v.duration > 0) && !kicked.has(v)) {
+          kicked.add(v);
+          v.muted = true;
+          v.play().catch(() => {});
+        }
+      }
+      if (role.phase === "probe") {
+        for (const [v] of ctrls) {
+          if (v.duration >= MIN_DUR && isFinite(v.duration) && !reported.has(v)) {
+            reported.add(v);
+            msg({ type: "autoProbe", duration: v.duration, key: videoKey(v), title: document.title || "" });
+          }
+        }
+        if (window === top && Date.now() - t0 > 90000) {
+          msg({ type: "autoFail", msg: "이 페이지에서 영상을 찾지 못했어요. 크롬에서 영상을 열고 직접 [자막 만들기]를 눌러 주세요." });
+          return;
+        }
+      } else {
+        for (const [v, c] of ctrls) {
+          if (isFinite(v.duration) && Math.abs(v.duration - role.duration) < 2 && c.state !== "listening") {
+            c.startPart(role);
+            return;
+          }
+        }
+        if (window === top && Date.now() - t0 > 120000) {
+          msg({ type: "autoFail", msg: "나눠 듣는 창에서 영상이 열리지 않았어요. 크롬에서 직접 [자막 만들기]를 눌러 주세요." });
+          return;
+        }
+      }
+      await new Promise((r) => setTimeout(r, 1000));
+      if (role.phase === "probe") {
+        const r2 = await msg({ type: "autoRole" });
+        if (!r2 || !r2.job) return;          // 작업이 끝났거나 취소됨
+        role = r2;
+      }
+    }
+  }
+  autoMain();
 
   // 시험용: 주소 끝에 #jpsub-autotest 가 있으면 첫 영상에서 바로 시작
   if (location.hash.includes("jpsub-autotest")) {
