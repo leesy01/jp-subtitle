@@ -679,3 +679,78 @@ def run_job(job, translator=None, srt_mode="ko", progress=None, cancel=None, tmp
     write_srt(job.srt_path, job.lines, srt_mode if job.translated else "ja")
     prog("done", 1, "완료")
     return job
+
+
+# ---------------------------------------------------------------- 내 컴퓨터의 영상 파일
+MEDIA_EXTS = {".mp4", ".mkv", ".avi", ".mov", ".wmv", ".webm", ".flv", ".ts", ".m2ts", ".m4v",
+              ".mpg", ".mpeg", ".3gp", ".mp3", ".m4a", ".wav", ".flac", ".aac", ".ogg", ".opus"}
+
+
+def is_media_file(path):
+    return os.path.isfile(path) and os.path.splitext(path)[1].lower() in MEDIA_EXTS
+
+
+def file_srt_path(video_path, ours=()):
+    """영상 옆, 같은 이름 .srt (팟플레이어가 저절로 불러옴).
+    이미 다른 자막이 있으면 덮어쓰지 않고 '이름.ko.srt' 로 (팟플레이어는 이것도 불러옴)."""
+    base = os.path.splitext(video_path)[0]
+    p = base + ".srt"
+    if not os.path.exists(p) or os.path.normcase(p) in {os.path.normcase(o) for o in ours}:
+        return p
+    return base + ".ko.srt"
+
+
+def run_file_job(job, translator=None, srt_mode="ko", progress=None, cancel=None, ours=()):
+    """내 컴퓨터에 있는 영상 파일 하나: 소리 꺼내기 → 받아쓰기 → 번역 → 영상 옆에 .srt.
+    원래 영상은 옮기거나 고치지 않는다."""
+    import hashlib
+    prog = progress or (lambda *a: None)
+    path = os.path.abspath(job.video_path)
+    if not os.path.isfile(path):
+        raise RuntimeError("영상 파일을 찾지 못했어요. 옮겨졌거나 지워졌을 수 있어요.")
+    job.video_path = path
+    stem = os.path.splitext(os.path.basename(path))[0]
+    job.title = job.title or stem
+    job.video_id = job.video_id or "file-" + hashlib.sha1(os.path.normcase(path).encode("utf-8")).hexdigest()[:12]
+    job.srt_path = file_srt_path(path, ours)
+    # 자막을 쓸 수 있는 폴더인지 먼저 (받아쓰기 다 하고 나서 실패하면 아까우니까)
+    try:
+        with open(job.srt_path, "a", encoding="utf-8"):
+            pass
+        if os.path.getsize(job.srt_path) == 0:
+            os.remove(job.srt_path)
+    except OSError:
+        raise RuntimeError("이 영상이 있는 폴더에는 자막을 저장할 수 없어요. 영상을 다른 폴더(예: 바탕화면)로 옮긴 뒤 다시 해 주세요.")
+
+    prog("audio", 0, "영상에서 소리를 꺼내는 중…")
+    try:
+        audio = load_audio(path)
+    except subprocess.CalledProcessError:
+        raise RuntimeError("이 파일에서 소리를 꺼내지 못했어요. 소리가 없거나 망가진 파일일 수 있어요.")
+    if cancel and cancel.is_set():
+        raise Cancelled()
+    if len(audio) < SAMPLE_RATE:
+        raise RuntimeError("이 파일에는 소리가 거의 없어요.")
+    job.duration = len(audio) / SAMPLE_RATE
+    prog("audio", 1, "")
+
+    # 파일 이름에 일본어가 있으면 받아쓰기 힌트로 (VID_1234 같은 이름은 오히려 방해라서 안 씀)
+    hint = stem if re.search(r"[\u3040-\u30ff\u4e00-\u9fff]", stem) else ""
+    prog("asr", 0, "받아쓰기 준비 중… (처음엔 조금 걸려요)")
+    with ASR_LOCK:
+        try:
+            job.lines = transcribe(audio, hint=hint, progress=prog, cancel=cancel)
+        finally:
+            unload_model()
+    if not job.lines:
+        raise RuntimeError("말소리를 찾지 못했어요. 음악만 있는 영상일 수 있어요.")
+
+    if translator is not None:
+        prog("translate", 0, f"{translator.name} 로 번역 중…")
+        translator.title = job.title
+        translator.translate(job.lines, prog, cancel)
+        job.translated = True
+
+    write_srt(job.srt_path, job.lines, srt_mode if job.translated else "ja")
+    prog("done", 1, "완료")
+    return job

@@ -1,4 +1,4 @@
-"""자막 메이커 — 일본어 영상 링크를 붙여 넣으면 한국어 자막을 만들어 팟플레이어로 열어 준다."""
+"""자막 메이커 — 일본어 영상 링크를 붙여 넣거나 영상 파일을 넣으면 한국어 자막을 만들어 팟플레이어로 열어 준다."""
 import ctypes
 import json
 import os
@@ -24,6 +24,23 @@ except Exception:
 import customtkinter as ctk  # noqa: E402
 
 import engine  # noqa: E402
+
+try:                                    # 영상 파일 끌어다 놓기 (없으면 [파일] 버튼만)
+    from tkinterdnd2 import DND_FILES, TkinterDnD
+except Exception:                       # noqa: BLE001
+    TkinterDnD = None
+
+
+class Root(ctk.CTk, *( (TkinterDnD.DnDWrapper,) if TkinterDnD else () )):
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.dnd = False
+        if TkinterDnD:
+            try:
+                self.TkdndVersion = TkinterDnD._require(self)
+                self.dnd = True
+            except Exception:           # noqa: BLE001
+                pass
 
 APP_NAME = "자막 메이커"
 APP_VERSION = "1.0.0"
@@ -225,8 +242,9 @@ def drive_free(letter):
 
 
 def item_files(item):
-    """목록 한 줄에 딸린 파일들 (영상 · 자막)."""
-    return [p for p in (item.get("video_path"), item.get("srt_path")) if p and os.path.exists(p)]
+    """목록 한 줄에 딸린, 지워도 되는 파일들. 내 컴퓨터 영상으로 만든 건 자막만 (원래 영상은 절대 안 지움)."""
+    paths = (item.get("srt_path"),) if item.get("local") else (item.get("video_path"), item.get("srt_path"))
+    return [p for p in paths if p and os.path.exists(p)]
 
 
 def item_size(item):
@@ -249,8 +267,10 @@ class App:
         self.busy = False
         self.cancel = None
         self.started_at = 0.0
+        self.pending = []           # 기다리는 영상 파일들 (여러 개 넣었을 때 하나씩)
+        self.local_job = False
 
-        r = self.root = ctk.CTk(fg_color=C["bg"])
+        r = self.root = Root(fg_color=C["bg"])
         r.title(APP_NAME)
         r.geometry("620x720")
         r.minsize(520, 520)
@@ -271,11 +291,13 @@ class App:
         row = ctk.CTkFrame(card, fg_color="transparent")
         row.pack(fill="x", padx=14, pady=(14, 6))
         self.url = ctk.CTkEntry(row, height=38, font=f(13), fg_color=C["bg"], border_color=C["line"],
-                                placeholder_text="유튜브 링크를 붙여 넣으세요")
+                                placeholder_text="유튜브 링크, 또는 영상 파일을 여기로 끌어다 놓기")
         self.url.pack(side="left", fill="x", expand=True)
         self.url.bind("<Return>", lambda e: self.start())
         ctk.CTkButton(row, text="붙여넣기", width=78, height=38, font=f(12), fg_color=C["btn"],
                       hover_color=C["btn_h"], command=self.paste).pack(side="left", padx=(8, 0))
+        ctk.CTkButton(row, text="영상 파일", width=78, height=38, font=f(12), fg_color=C["btn"],
+                      hover_color=C["btn_h"], command=self.pick_files).pack(side="left", padx=(6, 0))
         self.go_btn = ctk.CTkButton(card, text="자막 만들기", height=42, font=f(14, True), fg_color=C["accent"],
                                     hover_color=C["accent_h"], command=self.start)
         self.go_btn.pack(fill="x", padx=14, pady=(4, 8))
@@ -334,6 +356,10 @@ class App:
         self.list = ctk.CTkScrollableFrame(r, fg_color=C["card"], corner_radius=12)
         self.list.pack(fill="both", expand=True, padx=20, pady=(4, 18))
 
+        if r.dnd:                   # 창 어디에 놓아도 됨
+            r.drop_target_register(DND_FILES)
+            r.dnd_bind("<<Drop>>", self.on_drop)
+
         _use_app_icon(r)
         self.refresh_key_hint()
         self.refresh_drive()
@@ -359,6 +385,44 @@ class App:
         self.url.delete(0, "end")
         if m:
             self.url.insert(0, m.group(0))
+        elif engine.is_media_file((text or "").strip().strip('"')):    # 탐색기 '경로로 복사'
+            self.url.insert(0, text.strip().strip('"'))
+
+    def pick_files(self):
+        paths = filedialog.askopenfilenames(
+            parent=self.root, title="자막을 만들 영상 고르기 (여러 개 가능)",
+            filetypes=[("영상·소리 파일", " ".join("*" + e for e in sorted(engine.MEDIA_EXTS))), ("모든 파일", "*.*")])
+        if paths:
+            self.add_files(list(paths))
+
+    def on_drop(self, event):
+        self.add_files(list(self.root.tk.splitlist(event.data)))
+
+    def add_files(self, paths):
+        """영상 파일들을 줄 세우고, 쉬고 있으면 바로 시작."""
+        good = [os.path.abspath(p) for p in paths if engine.is_media_file(p)]
+        bad = len(paths) - len(good)
+        known = {os.path.normcase(p) for p in self.pending}
+        for p in good:
+            if os.path.normcase(p) not in known:
+                self.pending.append(p)
+                known.add(os.path.normcase(p))
+        if not good:
+            self.show_progress_card()
+            self.set_progress_text("영상 파일이 아니에요. mp4·mkv·avi 같은 영상(또는 mp3 같은 소리) 파일을 넣어 주세요.", C["bad"])
+            return
+        if self.busy:
+            self.set_progress_text(f"다음 차례로 {len(self.pending)}개 기다리는 중" + (f" (영상이 아닌 파일 {bad}개는 뺐어요)" if bad else ""))
+            return
+        self.next_file()
+
+    def next_file(self):
+        if self.busy or not self.pending:
+            return
+        path = self.pending.pop(0)
+        job = engine.Job(url="", out_dir=os.path.dirname(path), video_path=path)
+        self.local_job = True
+        self.run_worker(lambda cancel: self.work_file(job, cancel), elide(os.path.basename(path), 46))
 
     def on_focus(self, _e=None):
         """링크를 복사해 두고 앱을 누르면 저절로 들어가게 (칸이 비어 있을 때만)."""
@@ -452,6 +516,10 @@ class App:
         if self.busy:
             return
         url = self.url.get().strip()
+        if engine.is_media_file(url.strip('"')):
+            self.url.delete(0, "end")
+            self.add_files([url.strip('"')])
+            return
         if not URL_RE.match(url):
             self.show_progress_card()
             self.set_progress_text("링크가 아니에요. 유튜브 주소(https://…)를 붙여 넣어 주세요.", C["bad"])
@@ -460,6 +528,7 @@ class App:
             self.cancel_btn.configure(state="disabled")
             return
         job = engine.Job(url=url, out_dir=self.cfg["out_dir"])
+        self.local_job = False
         self.run_worker(lambda cancel: self.work_new(job, cancel), "영상 정보를 확인하고 있어요…")
 
     def run_worker(self, fn, title):
@@ -497,6 +566,15 @@ class App:
         save_lines(job.video_id or str(int(job.created)), job.lines)
         self.q.put(("done", job))
 
+    def work_file(self, job, cancel):
+        def prog(stage, p, msg):
+            self.q.put(("progress", (stage, p, msg, job.title)))
+        ours = [h.get("srt_path", "") for h in self.history]
+        engine.run_file_job(job, translator=self.translator(), srt_mode=self.cfg["srt_mode"],
+                            progress=prog, cancel=cancel, ours=ours)
+        save_lines(job.video_id, job.lines)
+        self.q.put(("done", job))
+
     def work_translate(self, item, cancel):
         lines = read_lines(item["id"])
         if not lines:
@@ -530,7 +608,10 @@ class App:
             if k == "translate" and not self.has_translator() and current != "translate":
                 lb.configure(text="번역 (키 없음)", fg_color=C["bg"], text_color=C["line"], width=100)
                 continue
-            lb.configure(text=STAGES[k][0], width=80)
+            name = STAGES[k][0]
+            if self.local_job:      # 내 영상: 받을 게 없음
+                name = {"audio": "소리 꺼내기", "video": "자막 저장"}.get(k, name)
+            lb.configure(text=name, width=80)
             if i < idx:
                 lb.configure(fg_color="#24382c", text_color=C["ok"])
             elif i == idx:
@@ -562,6 +643,8 @@ class App:
             self.set_progress_text(f"받아쓰기 {int(p * 100)}%  ·  {el}초\n「{elide(msg, 60)}」")
         elif stage == "translate" and msg and p > 0:
             self.set_progress_text(f"번역 {int(p * 100)}%  ·  {el}초\n「{elide(msg, 60)}」")
+        elif stage == "audio" and self.local_job:
+            self.set_progress_text(f"영상에서 소리를 꺼내는 중…  ·  {el}초")
         elif stage == "audio":
             self.set_progress_text(f"소리 받는 중… {int(p * 100)}%  ·  {el}초")
         elif msg:
@@ -573,7 +656,7 @@ class App:
         self.history.insert(0, {
             "id": vid, "title": job.title, "url": job.url, "duration": job.duration,
             "video_path": job.video_path, "srt_path": job.srt_path,
-            "translated": job.translated, "created": time.time(),
+            "translated": job.translated, "created": time.time(), "local": not job.url,
         })
         save_json(HISTORY_PATH, self.history[:200])
         self.refresh_list()
@@ -582,9 +665,11 @@ class App:
         self.bar.set(1)
         self.set_steps("done")
         what = "한국어 자막" if job.translated else "일본어 자막"
-        self.set_progress_text(f"✔ {what} 완성 ({len(job.lines)}줄, {el}초 걸림)", C["ok"])
-        self.url.delete(0, "end")
-        if self.cfg["auto_open"]:
+        left = f"\n다음 영상 {len(self.pending)}개 이어서 만들게요" if self.pending else ""
+        self.set_progress_text(f"✔ {what} 완성 ({len(job.lines)}줄, {el}초 걸림){left}", C["ok"])
+        if job.url:
+            self.url.delete(0, "end")
+        if self.cfg["auto_open"] and not self.pending:      # 여러 개면 다 끝난 뒤에 직접 고르게
             self.play(job.video_path)
 
     def on_translated(self, item):
@@ -627,6 +712,9 @@ class App:
             self.set_progress_text("✖ " + d.get("msg", ""), C["bad"])
 
     def on_error(self, msg):
+        if msg == "취소했어요." and self.pending:
+            self.pending.clear()
+            msg += " (기다리던 영상도 모두 뺐어요)"
         self.set_progress_text("✖ " + msg, C["bad"])
 
     def on_finished(self, _):
@@ -634,6 +722,8 @@ class App:
         self.cancel = None
         self.go_btn.configure(state="normal", text="자막 만들기")
         self.cancel_btn.configure(state="disabled")
+        if self.pending:            # 앞 영상이 실패해도 다음 영상은 계속
+            self.root.after(1500, self.next_file)
 
     # ---------- 최근 목록
     def refresh_list(self):
@@ -644,7 +734,7 @@ class App:
         sizes = {h["id"]: item_size(h) for h in items}
         self.total_lbl.configure(text=f"{len(items)}개 · {fmt_size(sum(sizes.values()))}" if items else "")
         if not items:
-            ctk.CTkLabel(self.list, text="아직 만든 자막이 없어요.\n유튜브 링크를 붙여 넣고 ‘자막 만들기’를 눌러 보세요.",
+            ctk.CTkLabel(self.list, text="아직 만든 자막이 없어요.\n유튜브 링크를 붙여 넣거나, 영상 파일을 이 창에 끌어다 놓아 보세요.",
                          font=f(12), text_color=C["sub"]).pack(pady=30)
             return
         has_key = self.has_translator()
@@ -658,7 +748,8 @@ class App:
             lang = "한국어" if h.get("translated") else "일본어만"
             when = time.strftime("%m/%d %H:%M", time.localtime(h.get("created", 0)))
             drive = os.path.splitdrive(h["video_path"])[0]
-            ctk.CTkLabel(left, text=f"{fmt_dur(h.get('duration'))} · {fmt_size(sizes[h['id']])} ({drive}) · {when} · {lang}",
+            where = f"내 영상 ({drive})" if h.get("local") else f"{fmt_size(sizes[h['id']])} ({drive})"
+            ctk.CTkLabel(left, text=f"{fmt_dur(h.get('duration'))} · {where} · {when} · {lang}",
                          font=f(11), text_color=C["sub"] if h.get("translated") else C["warn"],
                          anchor="w").pack(fill="x")
             bkw = dict(height=30, font=f(11), fg_color=C["btn"], hover_color=C["btn_h"])
@@ -687,11 +778,13 @@ class App:
         x = self.root.winfo_rootx() + self.root.winfo_width() // 2 - 200
         y = self.root.winfo_rooty() + self.root.winfo_height() // 2 - 100
         w.geometry(f"400x200+{x}+{y}")
-        ctk.CTkLabel(w, text="이 영상을 지울까요?", font=f(15, True), text_color=C["fg"], anchor="w").pack(
+        ctk.CTkLabel(w, text="이 자막을 지울까요?" if item.get("local") else "이 영상을 지울까요?", font=f(15, True), text_color=C["fg"], anchor="w").pack(
             fill="x", padx=20, pady=(18, 4))
         ctk.CTkLabel(w, text=elide(item["title"], 44), font=f(12), text_color=C["sub"], anchor="w").pack(
             fill="x", padx=20)
-        msg = ctk.CTkLabel(w, text=f"영상과 자막({fmt_size(item_size(item))})이 바로 지워져요.\n휴지통으로 가지 않아서 되돌릴 수 없어요.",
+        text = ("만든 자막 파일만 지워요.\n원래 영상은 그대로 남아요." if item.get("local") else
+                f"영상과 자막({fmt_size(item_size(item))})이 바로 지워져요.\n휴지통으로 가지 않아서 되돌릴 수 없어요.")
+        msg = ctk.CTkLabel(w, text=text,
                            font=f(12), text_color=C["warn"], anchor="w", justify="left")
         msg.pack(fill="x", padx=20, pady=(10, 0))
 
