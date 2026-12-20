@@ -291,13 +291,15 @@ def _listen(model, audio, opts, progress=None, cancel=None):
         if cancel and cancel.is_set():
             raise Cancelled()
         sure = s.no_speech_prob < 0.6 and s.avg_logprob > -0.8 and s.compression_ratio < 2.4
+        # 지어낸 문장은 줄로 나뉘면 'ご' / '視聴ありがとうございました' 처럼 쪼개져 줄마다 보면 못 잡음 → 구간 전체로 봄
+        made_up = any(p in s.text.replace(" ", "") for p in PHANTOMS)
         for l in _seg_lines(s, duration):
             i = int(l.start * 10)
             j = max(i + 1, int(l.end * 10))
             if mask[i:j].mean() >= 0.3:                      # 말소리 → 그대로
                 lines.append(l)
             elif (sure and i < n and float(np.median(rms[i:min(j, n)])) >= 0.01
-                  and not any(p in l.ja.replace(" ", "") for p in PHANTOMS)):
+                  and not made_up):
                 lines.append(l)                              # 음악·효과음 위 대사·노래
         if progress and duration:
             progress("asr", min(1.0, s.end / duration), s.text.strip())
