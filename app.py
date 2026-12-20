@@ -185,6 +185,58 @@ def elide(s, n):
     return s if len(s) <= n else s[:n - 1] + "…"
 
 
+def fmt_size(b):
+    if b >= 1024 ** 3:
+        return f"{b / 1024 ** 3:,.1f}GB"
+    if b >= 1024 ** 2:
+        return f"{b / 1024 ** 2:,.0f}MB"
+    return f"{max(b, 0) / 1024:,.0f}KB"
+
+
+def fixed_drives():
+    """내장 디스크 드라이브 글자 목록 (USB·CD·네트워크 드라이브 제외)."""
+    out = []
+    mask = ctypes.windll.kernel32.GetLogicalDrives()
+    for i in range(26):
+        if mask & (1 << i):
+            letter = chr(65 + i)
+            if ctypes.windll.kernel32.GetDriveTypeW(f"{letter}:\\") == 3:   # DRIVE_FIXED
+                out.append(letter)
+    return out
+
+
+def drive_dir(letter):
+    """드라이브를 고르면 쓸 기본 폴더."""
+    if letter == "C":
+        return str(Path.home() / "자막영상")
+    if os.path.isdir(f"{letter}:\\Videos"):
+        return f"{letter}:\\Videos\\자막영상"
+    return f"{letter}:\\자막영상"
+
+
+def drive_free(letter):
+    import shutil
+    try:
+        return shutil.disk_usage(f"{letter}:\\").free
+    except OSError:
+        return 0
+
+
+def item_files(item):
+    """목록 한 줄에 딸린 파일들 (영상 · 자막)."""
+    return [p for p in (item.get("video_path"), item.get("srt_path")) if p and os.path.exists(p)]
+
+
+def item_size(item):
+    total = 0
+    for p in item_files(item):
+        try:
+            total += os.path.getsize(p)
+        except OSError:
+            pass
+    return total
+
+
 # ---------------------------------------------------------------- 앱
 class App:
     def __init__(self):
@@ -198,7 +250,7 @@ class App:
 
         r = self.root = ctk.CTk(fg_color=C["bg"])
         r.title(APP_NAME)
-        r.geometry("620x640")
+        r.geometry("620x720")
         r.minsize(520, 520)
         f = lambda size, bold=False: ctk.CTkFont(FONT, size, "bold" if bold else "normal")
         self.f = f
@@ -225,6 +277,19 @@ class App:
         self.go_btn = ctk.CTkButton(card, text="자막 만들기", height=42, font=f(14, True), fg_color=C["accent"],
                                     hover_color=C["accent_h"], command=self.start)
         self.go_btn.pack(fill="x", padx=14, pady=(4, 8))
+
+        # 저장 위치 (드라이브 고르기)
+        srow = ctk.CTkFrame(card, fg_color="transparent")
+        srow.pack(fill="x", padx=14, pady=(0, 6))
+        ctk.CTkLabel(srow, text="저장 위치", font=f(12), text_color=C["sub"]).pack(side="left", padx=(2, 10))
+        self.drives = fixed_drives()
+        self.drive_seg = ctk.CTkSegmentedButton(
+            srow, values=[" "], font=f(11), height=28, command=self.pick_drive,
+            selected_color=C["accent"], selected_hover_color=C["accent_h"],
+            unselected_color=C["bg"], unselected_hover_color=C["btn_h"], fg_color=C["bg"])
+        self.drive_seg.pack(side="left")
+        self.dir_lbl = ctk.CTkLabel(card, text="", font=f(11), text_color=C["sub"], anchor="w")
+        self.dir_lbl.pack(fill="x", padx=18, pady=(0, 6))
         self.key_hint = ctk.CTkLabel(card, text="", font=f(11), text_color=C["warn"], anchor="w", justify="left")
         self.key_hint.pack(fill="x", padx=16, pady=(0, 10))
 
@@ -254,13 +319,17 @@ class App:
         self.cancel_btn.pack(side="right")
 
         # 최근
-        ctk.CTkLabel(r, text="최근 만든 자막", font=f(13, True), text_color=C["fg"], anchor="w").pack(
-            fill="x", padx=22, pady=(12, 2))
+        lhead = ctk.CTkFrame(r, fg_color="transparent")
+        lhead.pack(fill="x", padx=22, pady=(12, 2))
+        ctk.CTkLabel(lhead, text="최근 만든 자막", font=f(13, True), text_color=C["fg"]).pack(side="left")
+        self.total_lbl = ctk.CTkLabel(lhead, text="", font=f(11), text_color=C["sub"])
+        self.total_lbl.pack(side="right")
         self.list = ctk.CTkScrollableFrame(r, fg_color=C["card"], corner_radius=12)
         self.list.pack(fill="both", expand=True, padx=20, pady=(4, 18))
 
         _use_app_icon(r)
         self.refresh_key_hint()
+        self.refresh_drive()
         self.refresh_list()
         r.bind("<FocusIn>", self.on_focus, add="+")
         r.after(100, self.poll)
@@ -296,6 +365,32 @@ class App:
         else:
             self.key_hint.configure(text="⚠ DeepL 키가 없어서 지금은 일본어 자막만 만들어요. ⚙ 설정에서 키를 넣으면 한국어로 번역해요.")
             self.key_hint.pack_configure(pady=(0, 10))
+
+    # ---------- 저장 위치
+    def drive_label(self, letter):
+        return f"{letter} 드라이브 · {fmt_size(drive_free(letter))} 남음"
+
+    def refresh_drive(self):
+        """드라이브 버튼(남은 용량 포함)과 지금 폴더를 다시 보여 준다."""
+        self._seg_map = {self.drive_label(d): d for d in self.drives}
+        self.drive_seg.configure(values=list(self._seg_map))
+        cur = os.path.splitdrive(self.cfg["out_dir"])[0][:1].upper()
+        for label, d in self._seg_map.items():
+            if d == cur:
+                self.drive_seg.set(label)
+                break
+        else:
+            self.drive_seg.set("")
+        self.dir_lbl.configure(text=f"📁 {self.cfg['out_dir']}")
+
+    def pick_drive(self, label):
+        d = self._seg_map.get(label)
+        if not d:
+            return
+        if os.path.splitdrive(self.cfg["out_dir"])[0][:1].upper() != d:
+            self.cfg["out_dir"] = drive_dir(d)
+            save_json(CONFIG_PATH, self.cfg)
+        self.refresh_drive()
 
     def translator(self):
         k = self.cfg["deepl_key"].strip()
@@ -428,6 +523,7 @@ class App:
         })
         save_json(HISTORY_PATH, self.history[:200])
         self.refresh_list()
+        self.refresh_drive()
         el = int(time.time() - self.started_at)
         self.bar.set(1)
         self.set_steps("done")
@@ -460,6 +556,8 @@ class App:
             w.destroy()
         f = self.f
         items = [h for h in self.history if os.path.exists(h.get("video_path", ""))]
+        sizes = {h["id"]: item_size(h) for h in items}
+        self.total_lbl.configure(text=f"{len(items)}개 · {fmt_size(sum(sizes.values()))}" if items else "")
         if not items:
             ctk.CTkLabel(self.list, text="아직 만든 자막이 없어요.\n유튜브 링크를 붙여 넣고 ‘자막 만들기’를 눌러 보세요.",
                          font=f(12), text_color=C["sub"]).pack(pady=30)
@@ -470,13 +568,18 @@ class App:
             row.pack(fill="x", padx=4, pady=4)
             left = ctk.CTkFrame(row, fg_color="transparent")
             left.pack(side="left", fill="x", expand=True)
-            ctk.CTkLabel(left, text=elide(h["title"], 38), font=f(12, True), text_color=C["fg"],
+            ctk.CTkLabel(left, text=elide(h["title"], 30), font=f(12, True), text_color=C["fg"],
                          anchor="w").pack(fill="x")
             lang = "한국어" if h.get("translated") else "일본어만"
             when = time.strftime("%m/%d %H:%M", time.localtime(h.get("created", 0)))
-            ctk.CTkLabel(left, text=f"{fmt_dur(h.get('duration'))}  ·  {when}  ·  {lang}", font=f(11),
-                         text_color=C["sub"] if h.get("translated") else C["warn"], anchor="w").pack(fill="x")
+            drive = os.path.splitdrive(h["video_path"])[0]
+            ctk.CTkLabel(left, text=f"{fmt_dur(h.get('duration'))} · {fmt_size(sizes[h['id']])} ({drive}) · {when} · {lang}",
+                         font=f(11), text_color=C["sub"] if h.get("translated") else C["warn"],
+                         anchor="w").pack(fill="x")
             bkw = dict(height=30, font=f(11), fg_color=C["btn"], hover_color=C["btn_h"])
+            ctk.CTkButton(row, text="삭제", width=44, height=30, font=f(11), fg_color=C["btn"],
+                          hover_color="#5a2a2a", text_color="#f0a0a0",
+                          command=lambda it=h: self.confirm_delete(it)).pack(side="right", padx=(4, 0))
             ctk.CTkButton(row, text="▶ 보기", width=64, command=lambda p=h["video_path"]: self.play(p),
                           **bkw).pack(side="right", padx=(4, 0))
             ctk.CTkButton(row, text="폴더", width=48, command=lambda p=h["video_path"]: self.show_in_folder(p),
@@ -486,6 +589,60 @@ class App:
                               height=30, font=f(11),
                               command=lambda it=h: self.translate_item(it)).pack(side="right", padx=(4, 0))
             ctk.CTkFrame(self.list, fg_color=C["line"], height=1).pack(fill="x", padx=4)
+
+    def confirm_delete(self, item):
+        """지우기 전에 한 번 묻는다. 영상·자막·받아쓴 기록을 바로 지움 (휴지통 안 거침 — 공간 확보가 목적)."""
+        f = self.f
+        if getattr(self, "del_win", None) and self.del_win.winfo_exists():
+            self.del_win.destroy()
+        w = self.del_win = ctk.CTkToplevel(self.root, fg_color=C["bg"])
+        w.title("삭제")
+        w.resizable(False, False)
+        w.transient(self.root)
+        x = self.root.winfo_rootx() + self.root.winfo_width() // 2 - 200
+        y = self.root.winfo_rooty() + self.root.winfo_height() // 2 - 100
+        w.geometry(f"400x200+{x}+{y}")
+        ctk.CTkLabel(w, text="이 영상을 지울까요?", font=f(15, True), text_color=C["fg"], anchor="w").pack(
+            fill="x", padx=20, pady=(18, 4))
+        ctk.CTkLabel(w, text=elide(item["title"], 44), font=f(12), text_color=C["sub"], anchor="w").pack(
+            fill="x", padx=20)
+        msg = ctk.CTkLabel(w, text=f"영상과 자막({fmt_size(item_size(item))})이 바로 지워져요.\n휴지통으로 가지 않아서 되돌릴 수 없어요.",
+                           font=f(12), text_color=C["warn"], anchor="w", justify="left")
+        msg.pack(fill="x", padx=20, pady=(10, 0))
+
+        def do():
+            left = self.delete_item(item)
+            if left:
+                msg.configure(text="재생 중이라 못 지운 파일이 있어요.\n플레이어를 닫고 다시 눌러 주세요.", text_color=C["bad"])
+            else:
+                w.destroy()
+
+        brow = ctk.CTkFrame(w, fg_color="transparent")
+        brow.pack(fill="x", padx=20, pady=16, side="bottom")
+        ctk.CTkButton(brow, text="삭제", width=90, height=34, font=f(13, True), fg_color="#b94a4a",
+                      hover_color="#9c3c3c", command=do).pack(side="right")
+        ctk.CTkButton(brow, text="취소", width=80, height=34, font=f(12), fg_color=C["btn"],
+                      hover_color=C["btn_h"], command=w.destroy).pack(side="right", padx=8)
+        w.after(150, lambda: (w.lift(), w.focus_force()))
+
+    def delete_item(self, item):
+        """파일을 지우고 목록에서 뺀다. 못 지운 파일 수를 돌려준다 (재생 중이면 잠겨 있음)."""
+        left = 0
+        for p in item_files(item):
+            try:
+                os.remove(p)
+            except OSError:
+                left += 1
+        if not left:
+            try:
+                (JOBS_DIR / f"{item['id']}.json").unlink(missing_ok=True)
+            except OSError:
+                pass
+            self.history = [h for h in self.history if h.get("id") != item.get("id")]
+            save_json(HISTORY_PATH, self.history)
+        self.refresh_list()
+        self.refresh_drive()        # 남은 용량 다시
+        return left
 
     def translate_item(self, item):
         if self.busy:
@@ -582,6 +739,7 @@ class App:
                             auto_open=bool(auto.get()))
             save_json(CONFIG_PATH, self.cfg)
             self.refresh_key_hint()
+            self.refresh_drive()
             self.refresh_list()
             w.destroy()
 
