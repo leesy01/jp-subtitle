@@ -237,7 +237,7 @@
       if (!c) return;
       const fs = document.fullscreenElement;
       const nativeFs = fs === v;               // 영상만 전체 화면 → 기본 자막으로
-      const on = this.state === "ready" && this.subsOn && this.lines.length && !this.inAd();
+      const on = this.state === "ready" && this.subsOn && this.lines.length && !this.inAd() && !OFF;
       if (this.track) {
         const want = on && nativeFs ? "showing" : "hidden";
         if (this.track.mode !== want) this.track.mode = want;
@@ -716,6 +716,30 @@
     }
   }
 
+  // ---------- 켜기·끄기 (툴바 아이콘). 꺼진 페이지는 막대·자막을 숨기고 미리 듣기를 멈춘다.
+  // 앱의 "주소만 넣기"(나눠 듣는 창)는 사용자가 직접 시킨 것이라 꺼져 있어도 그대로.
+  let OFF = false;
+  const topHost = (() => {
+    try {
+      const a = location.ancestorOrigins;
+      return a && a.length ? new URL(a[a.length - 1]).host : location.host;
+    } catch (e) { return location.host; }
+  })();
+  async function applyOff() {
+    const { off = false, offSites = [] } = await chrome.storage.local.get(["off", "offSites"]).catch(() => ({}));
+    OFF = !!off || offSites.includes(topHost);
+    if (OFF) document.documentElement.dataset.jpsubOff = "1";
+    else delete document.documentElement.dataset.jpsubOff;
+    for (const [, c] of ctrls) {
+      if (OFF && !c.auto && c.state === "listening") c.stop();
+      c.renderCap();
+    }
+    if (window === top) msg({ type: "offState", off: OFF });
+  }
+  chrome.storage.onChanged.addListener((ch, area) => {
+    if (area === "local" && (ch.off || ch.offSites)) applyOff();
+  });
+
   // ---------- 영상 찾기
   const ctrls = new Map();
   function scan() {
@@ -723,6 +747,7 @@
     for (const [v, c] of ctrls) if (!c.tick()) ctrls.delete(v);
   }
   setInterval(scan, 250);
+  applyOff();
   document.addEventListener("mousemove", (e) => {
     for (const [v, c] of ctrls) {
       const r = v.getBoundingClientRect();

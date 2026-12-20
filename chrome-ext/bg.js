@@ -140,6 +140,13 @@ chrome.runtime.onMessage.addListener((m, sender, send) => {
     });
     return true;
   }
+  // 이 탭에서 꺼져 있으면 툴바 아이콘에 OFF 표시
+  if (m && m.type === "offState" && tabId != null) {
+    chrome.action.setBadgeBackgroundColor({ tabId, color: "#8a3b3b" }).catch(() => {});
+    chrome.action.setBadgeText({ tabId, text: m.off ? "OFF" : "" }).catch(() => {});
+    send({ ok: true });
+    return;
+  }
   if (m && m.type === "autoClaim" && tabId != null) {
     claim(m.id, tabId, m.screen).then(() => send({ ok: true }));
     return true;
@@ -221,7 +228,7 @@ chrome.windows.onRemoved.addListener(async (wid) => {
 // ---------- 자동 새로 고침: 자막 메이커 폴더의 확장 프로그램 파일이 바뀌면 (새 버전으로 덮어쓰면)
 // chrome://extensions 에서 ↻ 를 누르지 않아도 스스로 다시 불러온다.
 // 불러온 순간의 파일 지문을 저장해 두고, 앱이 알려 주는 지금 파일 지문과 1분마다 비교.
-const EXT_FILES = ["manifest.json", "bg.js", "content.js", "content.css", "page.js"];
+const EXT_FILES = ["manifest.json", "bg.js", "content.js", "content.css", "page.js", "popup.html", "popup.js"];
 
 async function filesHash() {
   const enc = new TextEncoder();

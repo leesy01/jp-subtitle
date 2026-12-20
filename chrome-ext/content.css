@@ -12,6 +12,10 @@ video::cue(.ja) {
   font-size: max(13px, 2.2vh);
 }
 
+/* 툴바 아이콘에서 끈 페이지: 막대·자막 숨김 */
+html[data-jpsub-off] .jpsub-bar,
+html[data-jpsub-off] .jpsub-cap { display: none !important; }
+
 /* 영상 위 작은 막대 */
 .jpsub-bar {
   position: fixed !important;

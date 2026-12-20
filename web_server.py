@@ -36,7 +36,7 @@ SERVER_VERSION = "1"
 
 
 EXT_DIR = Path(__file__).resolve().parent / "chrome-ext"
-EXT_FILES = ["manifest.json", "bg.js", "content.js", "content.css", "page.js"]
+EXT_FILES = ["manifest.json", "bg.js", "content.js", "content.css", "page.js", "popup.html", "popup.js"]
 
 
 def ext_hash():
