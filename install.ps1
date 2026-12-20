@@ -59,6 +59,8 @@ if ($LASTEXITCODE -ne 0) {
     Wait-Key ' Enter 를 누르면 닫혀요'
     exit 1
 }
+# 노래 목소리 뽑기 부품 (실패해도 괜찮음 — 처음 노래를 만들 때 다시 받음)
+& $Py (Join-Path $Here 'vocals.py') --setup | Out-Null
 Say ' 부품 설치 끝' Green
 
 # ---------- 3. 자동 업데이트 (이 폴더를 GitHub 저장소와 연결 → 앱이 켜져 있으면 새 버전을 알아서 받음)

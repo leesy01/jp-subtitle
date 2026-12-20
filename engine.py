@@ -243,7 +243,8 @@ def unload_model():
     gc.collect()
 
 
-def transcribe(audio, hint="", progress=None, cancel=None):
+def transcribe(audio, hint="", progress=None, cancel=None, media=None):
+    """media: 원래 영상·소리 파일 (있으면 노래 목소리 뽑기를 원래 음질로 함)."""
     model = get_model()
     duration = len(audio) / SAMPLE_RATE
     lang = detect_lang(model, audio)
@@ -255,6 +256,47 @@ def transcribe(audio, hint="", progress=None, cancel=None):
                 # turbo 모델의 문장 시간은 1초 단위로 뭉개져 대사보다 최대 0.85초 일찍 뜸 →
                 # 단어마다 시간을 재서 첫 단어가 나올 때 띄운다
                 word_timestamps=True)
+    lines = _vad_pass(model, audio, opts, progress, cancel)
+
+    # 노래: 말소리 감지(VAD)는 반주 위의 노랫소리를 말로 안 봐서 통째로 버린다 (말하는 영상은 0%, 노래는 64~94%).
+    # 소리는 큰데 자막이 안 나온 구간이 있으면 → 반주를 빼고 목소리만 뽑아 다시 받아쓴다.
+    # 대부분이 그렇다면 노래 영상 → 전체를 목소리만으로 다시 (앞서 잡은 줄도 반주 때문에 틀리기 쉬움)
+    runs = _loud_runs(audio, lines)
+    if not runs:
+        return tidy_lines(lines)
+    import vocals
+
+    def sprog(msg):
+        if progress:
+            progress("asr", 0.99, "🎵 " + msg)
+
+    def listen(a, offset):
+        out = _vad_pass(model, a, opts, None, cancel)
+        out += _relisten(model, a, out, opts, cancel)
+        return [Line(round(l.start + offset, 2), round(l.end + offset, 2), l.ja) for l in out]
+
+    if sum(b - a for a, b in runs) >= 0.2 * duration:
+        voc = vocals.separate(audio, media=media, progress=sprog, cancel=cancel)
+        if cancel and cancel.is_set():
+            raise Cancelled()
+        if voc is not None and len(voc) >= len(audio) - SAMPLE_RATE:
+            sprog("목소리만으로 다시 받아쓰는 중…")
+            return tidy_lines(sorted(listen(voc[:len(audio)], 0.0), key=lambda l: l.start))
+    for a, b in runs:
+        if cancel and cancel.is_set():
+            raise Cancelled()
+        a0, b0 = max(0.0, a - 1.0), min(duration, b + 1.0)     # 앞뒤로 조금 여유
+        voc = vocals.separate(audio, media=media, start=a0, end=b0, progress=sprog, cancel=cancel)
+        if voc is not None:
+            lines += [l for l in listen(voc, a0) if a - 0.5 <= l.start < b]
+        else:                                                  # 목소리 뽑기를 못 하면 섞인 소리 그대로
+            lines += _relisten(model, audio, lines, opts, cancel, only=(a, b))
+    lines.sort(key=lambda l: l.start)
+    return tidy_lines(lines)
+
+
+def _vad_pass(model, audio, opts, progress=None, cancel=None):
+    duration = len(audio) / SAMPLE_RATE
     segs, _info = model.transcribe(audio, vad_filter=True, **opts)
     lines = []
     for s in segs:
@@ -263,20 +305,24 @@ def transcribe(audio, hint="", progress=None, cancel=None):
         lines += _seg_lines(s, duration)
         if progress and duration:
             progress("asr", min(1.0, s.end / duration), s.text.strip())
+    return lines
 
-    # 노래: 말소리 감지(VAD)는 반주 위의 노랫소리를 말로 안 봐서 통째로 버린다 →
-    # 소리는 큰데 자막이 하나도 안 나온 구간만 따로 잘라 감지 없이 다시 받아쓴다 (확신하는 줄만 남김)
+
+def _relisten(model, audio, lines, opts, cancel=None, only=None):
+    """소리는 큰데 줄이 없는 구간을 말소리 감지 없이 다시 받아쓴다 (확신하는 줄만). only=(a,b): 그 구간 안만."""
+    out = []
     for a, b in _missed_loud(audio, lines):
+        if only and not (only[0] - 0.01 <= a and b <= only[1] + 0.01):
+            continue
         if cancel and cancel.is_set():
             raise Cancelled()
         clip = audio[int(a * SAMPLE_RATE):int(b * SAMPLE_RATE)]
         segs, _info = model.transcribe(clip, vad_filter=False, **opts)
         for s in segs:
             if s.no_speech_prob < 0.6 and s.avg_logprob > -0.8 and s.compression_ratio < 2.4:
-                lines += [Line(round(l.start + a, 2), round(l.end + a, 2), l.ja)
-                          for l in _seg_lines(s, b - a, strict=True)]
-    lines.sort(key=lambda l: l.start)
-    return tidy_lines(lines)
+                out += [Line(round(l.start + a, 2), round(l.end + a, 2), l.ja)
+                        for l in _seg_lines(s, b - a, strict=True)]
+    return out
 
 
 def detect_lang(model, audio):
@@ -337,9 +383,8 @@ def _seg_lines(s, duration, strict=False):
     return [Line(round(start, 2), round(end, 2), text)]
 
 
-def _missed_loud(audio, lines, min_len=5.0, chunk=28.0):
-    """소리가 큰데 자막 줄이 없는 구간 (노래 등). 0.5초 단위로 보고, 5초 이상 이어진 곳만.
-    Whisper 가 한 번에 듣는 30초보다 짧게 잘라 돌려준다."""
+def _loud_runs(audio, lines, min_len=5.0):
+    """소리가 큰데 자막 줄이 없는 구간들 (노래 등). 0.5초 단위로 보고, 5초 이상 이어진 곳만."""
     step = SAMPLE_RATE // 2
     n = len(audio) // step
     if n < 2:
@@ -357,13 +402,17 @@ def _missed_loud(audio, lines, min_len=5.0, chunk=28.0):
             j = i
             while j < n and (loud[j] or (j + 2 < n and loud[j + 1:j + 3].any())):   # 1초 이하 틈은 이어 봄
                 j += 1
-            runs.append((i / 2, j / 2))
+            if (j - i) / 2 >= min_len:
+                runs.append((i / 2, j / 2))
             i = j
         i += 1
+    return runs
+
+
+def _missed_loud(audio, lines, chunk=28.0):
+    """_loud_runs 를 Whisper 가 한 번에 듣는 30초보다 짧게 잘라 돌려준다."""
     out = []
-    for a, b in runs:
-        if b - a < min_len:
-            continue
+    for a, b in _loud_runs(audio, lines):
         k = max(1, int(np.ceil((b - a) / chunk)))
         out += [(a + (b - a) * q / k, a + (b - a) * (q + 1) / k) for q in range(k)]
     return out
@@ -825,10 +874,11 @@ def run_job(job, translator=None, srt_mode="ko", progress=None, cancel=None, tmp
 
     # 소리를 먼저 받고 (작아서 금방), 받아쓰기하는 동안 영상을 옆에서 받는다.
     # 유튜브는 같은 영상을 동시에 둘 받으면 거부(403)할 수 있어 받기는 한 번에 하나씩.
-    with tempfile.TemporaryDirectory(dir=tmp_root) as tmp:
-        prog("audio", 0, "소리 받는 중…")
-        apath = download_audio(job.url, tmp, prog, cancel)
-        audio = load_audio(apath)
+    # 받은 소리 파일은 받아쓰기가 끝날 때까지 둔다 (노래면 원래 음질로 목소리를 뽑음)
+    tmpd = tempfile.TemporaryDirectory(dir=tmp_root)
+    prog("audio", 0, "소리 받는 중…")
+    apath = download_audio(job.url, tmpd.name, prog, cancel)
+    audio = load_audio(apath)
     if not job.duration:
         job.duration = len(audio) / SAMPLE_RATE
 
@@ -846,9 +896,10 @@ def run_job(job, translator=None, srt_mode="ko", progress=None, cancel=None, tmp
     prog("asr", 0, "받아쓰기 준비 중… (처음엔 조금 걸려요)")
     with ASR_LOCK:
         try:
-            job.lines = transcribe(audio, hint=job.title, progress=prog, cancel=cancel)
+            job.lines = transcribe(audio, hint=job.title, progress=prog, cancel=cancel, media=apath)
         finally:
             unload_model()
+            tmpd.cleanup()
     if not job.lines:
         raise RuntimeError("말소리를 찾지 못했어요. 음악만 있는 영상일 수 있어요.")
 
@@ -930,7 +981,7 @@ def run_file_job(job, translator=None, srt_mode="ko", progress=None, cancel=None
     prog("asr", 0, "받아쓰기 준비 중… (처음엔 조금 걸려요)")
     with ASR_LOCK:
         try:
-            job.lines = transcribe(audio, hint=hint, progress=prog, cancel=cancel)
+            job.lines = transcribe(audio, hint=hint, progress=prog, cancel=cancel, media=path)
         finally:
             unload_model()
     if not job.lines:
