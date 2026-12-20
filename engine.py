@@ -246,7 +246,10 @@ def unload_model():
 def transcribe(audio, hint="", progress=None, cancel=None):
     model = get_model()
     duration = len(audio) / SAMPLE_RATE
-    opts = dict(language="ja", beam_size=5,
+    lang = detect_lang(model, audio)
+    if lang != "ja" and hint and _ja(hint):
+        hint = ""                                       # 일본어 제목은 영어 받아쓰기를 일본어 쪽으로 끌어당김
+    opts = dict(language=lang, beam_size=5,
                 condition_on_previous_text=False,       # 같은 말 반복(환각) 줄이기
                 initial_prompt=hint or None,            # 영상 제목 → 이름·한자(傷害/障害 같은 동음이의어) 힌트
                 # turbo 모델의 문장 시간은 1초 단위로 뭉개져 대사보다 최대 0.85초 일찍 뜸 →
@@ -274,6 +277,34 @@ def transcribe(audio, hint="", progress=None, cancel=None):
                           for l in _seg_lines(s, b - a, strict=True)]
     lines.sort(key=lambda l: l.start)
     return tidy_lines(lines)
+
+
+def detect_lang(model, audio):
+    """일본어(ja)인지 영어(en)인지. 말소리 부분에서 30초씩 최대 4곳을 들어 평균을 내고,
+    영어가 확실히 많을 때만 en (일본어 영상에 영어가 조금 섞인 건 ja 그대로 — 섞인 영어는 ja 로도 영어로 적힘)."""
+    from faster_whisper.vad import get_speech_timestamps, VadOptions, collect_chunks
+    win = 30 * SAMPLE_RATE
+    try:
+        ts = get_speech_timestamps(audio, VadOptions())
+        speech = np.concatenate(collect_chunks(audio, ts)[0]) if ts else audio[:0]
+    except Exception:
+        speech = audio[:0]
+    if len(speech) < 20 * SAMPLE_RATE:          # 노래처럼 말소리 감지가 거의 못 잡으면 그냥 전체에서
+        speech = audio
+    if len(speech) < 2 * SAMPLE_RATE:
+        return "ja"
+    k = max(1, min(4, len(speech) // win))
+    starts = [int((len(speech) - min(win, len(speech))) * q / max(1, k - 1)) for q in range(k)] if k > 1 else [0]
+    total = {}
+    for s in starts:
+        try:
+            _l, _p, probs = model.detect_language(speech[s:s + win])
+        except Exception:
+            return "ja"
+        for code, pr in probs:
+            total[code] = total.get(code, 0) + pr / len(starts)
+    en, ja = total.get("en", 0), total.get("ja", 0)
+    return "en" if en >= 0.5 and en > 2 * ja else "ja"
 
 
 def _ja(text):
@@ -366,7 +397,7 @@ def split_words(words):
             break
         t = "".join(x.word for x in cur).strip()
         last = w.word.strip()[-1:]
-        if ((last in "。！？!?♪" and w.end - cur[0].start >= 1.0 and len(t) >= 4)
+        if ((last in "。！？!?♪." and w.end - cur[0].start >= 1.0 and len(t) >= 4)
                 or nxt.start - w.end >= 0.8
                 or (_phrase_break(nxt) and w.end - cur[0].start >= 1.0 and len(t) >= 4)   # Whisper 의 구절 경계
                 or (len(t) >= 40 and last in "、,")
@@ -380,13 +411,16 @@ def split_words(words):
 
 # Whisper 가 조용한 곳(특히 영상 끝)에서 지어내는 단골 문장
 PHANTOMS = ("ご視聴ありがとうございました", "ご視聴ありがとうございます", "チャンネル登録", "高評価",
-            "お疲れ様でした", "最後までご覧いただき", "おやすみなさい")
+            "お疲れ様でした", "最後までご覧いただき", "おやすみなさい",
+            "Thankyouforwatching", "Thanksforwatching", "Pleasesubscribe")
 
 
 def _is_phantom(text, words, seg, duration, strict=False):
     """단골 가짜 문장인데 영상 맨 끝 1.5초 안이거나 확신도가 낮으면 지어낸 것으로 본다.
     (진짜로 그렇게 말하는 영상도 있으니 문장만 보고 지우진 않는다. strict: 노래 구간 다시 듣기 — 무조건 버림)"""
     t = text.replace(" ", "").replace("。", "").replace("！", "").replace("!", "")
+    if sum(k in t for k in ("作詞", "作曲", "編曲")) >= 2 and len(t) <= 30:    # 노래 앞에 지어내는 "作詞・作曲 ○○"
+        return True
     if not any(p in t for p in PHANTOMS) or len(t) > 30:
         return False
     if strict:
@@ -442,8 +476,9 @@ class DeepLTranslator:
         self.url = f"https://{host}/v2/translate"
 
     def _post(self, texts, context):
-        data = [("text", t) for t in texts] + [
-            ("source_lang", "JA"), ("target_lang", "KO"),
+        src = [("source_lang", "JA")] if any(_ja(t) for t in texts) else []    # 영어 영상이면 DeepL 이 알아서
+        data = [("text", t) for t in texts] + src + [
+            ("target_lang", "KO"),
             ("split_sentences", "nonewlines"), ("preserve_formatting", "1"),
         ]
         if context:
@@ -520,6 +555,7 @@ CLAUDE_SYSTEM = """당신은 일본어 영상의 한국어 자막 번역가입�
 - 화자의 말투를 살립니다: 존댓말·반말, 격식, 감정, 말버릇. 같은 사람의 말투는 앞뒤 줄과 일관되게 유지합니다.
 - 인물·지명·작품 이름은 한국에서 통용되는 표기를 쓰고, 한 번 정한 표기는 계속 같게 씁니다.
 - 일본어 받아쓰기는 음성 인식이라 동음이의어 오류(예: 傷害/障害)나 빠진 글자가 있을 수 있습니다. 앞뒤 맥락으로 원래 뜻을 짐작해 번역합니다.
+- 영어 등 다른 언어로 된 줄(노래 가사 등)도 똑같이 자연스러운 한국어로 옮깁니다.
 - "えー", "あの" 같은 군말만 있는 줄은 "음", "저기"처럼 짧게 옮깁니다. 빈 문자열로 두지 않습니다.
 - 설명, 주석, 괄호 속 원문은 붙이지 않습니다."""
 
