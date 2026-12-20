@@ -244,9 +244,8 @@ def unload_model():
 
 
 def transcribe(audio, hint="", progress=None, cancel=None, media=None):
-    """media: 원래 영상·소리 파일 (있으면 노래 목소리 뽑기를 원래 음질로 함)."""
+    """media: 원래 영상·소리 파일 (예전 노래 목소리 뽑기용, 지금은 안 씀 — 부르는 쪽 호환용으로 남김)."""
     model = get_model()
-    duration = len(audio) / SAMPLE_RATE
     lang = detect_lang(model, audio)
     if lang != "ja" and hint and _ja(hint):
         hint = ""                                       # 일본어 제목은 영어 받아쓰기를 일본어 쪽으로 끌어당김
@@ -256,53 +255,50 @@ def transcribe(audio, hint="", progress=None, cancel=None, media=None):
                 # turbo 모델의 문장 시간은 1초 단위로 뭉개져 대사보다 최대 0.85초 일찍 뜸 →
                 # 단어마다 시간을 재서 첫 단어가 나올 때 띄운다
                 word_timestamps=True)
-    lines = _vad_pass(model, audio, opts, progress, cancel)
-
-    # 노래: 말소리 감지(VAD)는 반주 위의 노랫소리를 말로 안 봐서 통째로 버린다 (말하는 영상은 0%, 노래는 64~94%).
-    # 소리는 큰데 자막이 안 나온 구간이 있으면 → 반주를 빼고 목소리만 뽑아 다시 받아쓴다.
-    # 대부분이 그렇다면 노래 영상 → 전체를 목소리만으로 다시 (앞서 잡은 줄도 반주 때문에 틀리기 쉬움)
-    runs = _loud_runs(audio, lines)
-    if not runs:
-        return tidy_lines(lines)
-    import vocals
-
-    def sprog(msg):
-        if progress:
-            progress("asr", 0.99, "🎵 " + msg)
-
-    def listen(a, offset):
-        out = _vad_pass(model, a, opts, None, cancel)
-        out += _relisten(model, a, out, opts, cancel)
-        return [Line(round(l.start + offset, 2), round(l.end + offset, 2), l.ja) for l in out]
-
-    if sum(b - a for a, b in runs) >= 0.2 * duration:
-        voc = vocals.separate(audio, media=media, progress=sprog, cancel=cancel)
-        if cancel and cancel.is_set():
-            raise Cancelled()
-        if voc is not None and len(voc) >= len(audio) - SAMPLE_RATE:
-            sprog("목소리만으로 다시 받아쓰는 중…")
-            return tidy_lines(sorted(listen(voc[:len(audio)], 0.0), key=lambda l: l.start))
-    for a, b in runs:
-        if cancel and cancel.is_set():
-            raise Cancelled()
-        a0, b0 = max(0.0, a - 1.0), min(duration, b + 1.0)     # 앞뒤로 조금 여유
-        voc = vocals.separate(audio, media=media, start=a0, end=b0, progress=sprog, cancel=cancel)
-        if voc is not None:
-            lines += [l for l in listen(voc, a0) if a - 0.5 <= l.start < b]
-        else:                                                  # 목소리 뽑기를 못 하면 섞인 소리 그대로
-            lines += _relisten(model, audio, lines, opts, cancel, only=(a, b))
+    lines = _listen(model, audio, opts, progress, cancel)
+    # 그래도 소리가 큰데 줄이 없는 5초 넘는 구간이 남으면 (Whisper 가 30초 창 하나를 통째로 건너뛰는 경우) 다시 들어 봄
+    lines += _relisten(model, audio, lines, opts, cancel)
     lines.sort(key=lambda l: l.start)
     return tidy_lines(lines)
 
 
-def _vad_pass(model, audio, opts, progress=None, cancel=None):
+def _speech_mask(audio):
+    """0.1초 단위: 말소리 감지(VAD)가 말이라고 본 곳 True."""
+    from faster_whisper.vad import get_speech_timestamps, VadOptions
+    mask = np.zeros(int(len(audio) / SAMPLE_RATE * 10) + 2, bool)
+    try:
+        for t in get_speech_timestamps(audio, VadOptions(speech_pad_ms=400)):
+            mask[int(t["start"] / SAMPLE_RATE * 10):int(t["end"] / SAMPLE_RATE * 10) + 1] = True
+    except Exception:
+        mask[:] = True
+    return mask
+
+
+def _listen(model, audio, opts, progress=None, cancel=None):
+    """말소리 감지(VAD)로 미리 자르지 않고 전체를 듣는다.
+    VAD 로 자르면 배경음악·효과음 위의 외치는 대사와 노래를 말이 아니라고 통째로 버림
+    (사람 자막과 비교: 애니 23.0→16.4%, 노래 16.7→11.4%, 말하는 영상 6.38→6.02%).
+    대신 조용한 곳에서 지어내는 말('ご視聴ありがとうございました')이 생기므로,
+    VAD 가 말이 아니라고 본 곳의 줄은 소리가 크고 Whisper 가 확신할 때만 남긴다."""
     duration = len(audio) / SAMPLE_RATE
-    segs, _info = model.transcribe(audio, vad_filter=True, **opts)
+    mask = _speech_mask(audio)
+    step = SAMPLE_RATE // 10
+    n = len(audio) // step
+    rms = np.sqrt(np.mean(audio[:n * step].reshape(n, step) ** 2, axis=1)) if n else np.zeros(1)
+    segs, _info = model.transcribe(audio, vad_filter=False, **opts)
     lines = []
     for s in segs:
         if cancel and cancel.is_set():
             raise Cancelled()
-        lines += _seg_lines(s, duration)
+        sure = s.no_speech_prob < 0.6 and s.avg_logprob > -0.8 and s.compression_ratio < 2.4
+        for l in _seg_lines(s, duration):
+            i = int(l.start * 10)
+            j = max(i + 1, int(l.end * 10))
+            if mask[i:j].mean() >= 0.3:                      # 말소리 → 그대로
+                lines.append(l)
+            elif (sure and i < n and float(np.median(rms[i:min(j, n)])) >= 0.01
+                  and not any(p in l.ja.replace(" ", "") for p in PHANTOMS)):
+                lines.append(l)                              # 음악·효과음 위 대사·노래
         if progress and duration:
             progress("asr", min(1.0, s.end / duration), s.text.strip())
     return lines
