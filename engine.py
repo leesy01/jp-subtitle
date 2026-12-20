@@ -259,13 +259,14 @@ def transcribe(audio, hint="", progress=None, cancel=None):
         if cancel and cancel.is_set():
             raise Cancelled()
         text = s.text.strip()
-        words = [w for w in (s.words or []) if w.word.strip()]
+        words = fix_words([w for w in (s.words or []) if w.word.strip()])
         if text and _is_phantom(text, words, s, duration):
             continue
         if text:
             start = words[0].start if words else s.start
             end = words[-1].end if words else s.end
-            pause = any(b.start - a.end >= 0.8 for a, b in zip(words, words[1:]))
+            pause = any(b.start - a.end >= 0.8 or (b.word.startswith(" ") and b.start - start >= 1.0)
+                        for a, b in zip(words, words[1:]))
             if words and (end - start > 7 or len(text) > 35 or pause):     # 긴 덩어리·중간에 쉰 줄은 나눔
                 for ws in split_words(words):
                     t = "".join(w.word for w in ws).strip()
@@ -276,6 +277,23 @@ def transcribe(audio, hint="", progress=None, cancel=None):
         if progress and duration:
             progress("asr", min(1.0, s.end / duration), text)
     return tidy_lines(lines)
+
+
+def fix_words(words):
+    """Whisper 는 다음 문장의 첫 글자를 앞 침묵 쪽에 붙이곤 한다 (예: '私' 하나가 2.4초, '起' 뒤에 1.6초 침묵).
+    그 글자를 실제 말이 시작되는 곳으로 옮긴다 → 자막이 말 시작에 맞춰 뜨고, 줄이 그 앞에서 나뉜다."""
+    import dataclasses
+    mv = lambda w, **kw: dataclasses.replace(w, **kw) if dataclasses.is_dataclass(w) else w._replace(**kw)  # noqa: E731
+    out = list(words)
+    for i, w in enumerate(out):
+        short = len(w.word.strip()) <= 2
+        nxt = out[i + 1] if i + 1 < len(out) else None
+        if short and w.end - w.start > 1.0:                      # 한두 글자가 1초 넘게 → 침묵을 덮고 있음
+            out[i] = w = mv(w, start=round(w.end - 0.3, 2))
+        if short and nxt and nxt.start - w.end >= 0.8 and (i == 0 or w.word.startswith(" ")
+                                                           or out[i - 1].word.strip()[-1:] in "。！？!?"):
+            out[i] = mv(w, start=round(nxt.start - 0.3, 2), end=nxt.start)   # 새 문장 첫 글자 → 뒤 말에 붙임
+    return out
 
 
 def split_words(words):
@@ -291,6 +309,7 @@ def split_words(words):
         last = w.word.strip()[-1:]
         if ((last in "。！？!?♪" and w.end - cur[0].start >= 1.0 and len(t) >= 4)
                 or nxt.start - w.end >= 0.8
+                or (nxt.word.startswith(" ") and w.end - cur[0].start >= 1.0 and len(t) >= 4)   # Whisper 의 구절 경계
                 or (len(t) >= 40 and last in "、,")
                 or len(t) >= 70):
             chunks.append(cur)

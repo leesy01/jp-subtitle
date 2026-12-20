@@ -2,9 +2,9 @@
 // 확장 프로그램 쪽에서 대신 보내 준다.
 // + 나눠 듣기: 앱이 주소만 주면 최소화된 창을 열어 영상을 여러 구간으로 나눠 동시에 듣게 한다.
 const BASE = "http://127.0.0.1:47321";
-const MAX_PARTS = 6;         // 1배속이라 6토막 (2시간 → 약 20분). 탭은 1.5초 간격으로 열어 사이트 부담을 줄임
+const MAX_PARTS = 6;         // 1배속이라 6토막 (2시간 → 약 20분). 탭은 1초 간격으로 열어 사이트 부담을 줄임
 const RETRY = 1;             // 토막 하나가 실패하면 그 토막만 새 탭으로 한 번 더
-const PART_MIN = 300;       // 구간 하나가 이보다 짧아지게는 안 나눔 (초)
+const PART_MIN = 150;       // 구간 하나가 이보다 짧아지게는 안 나눔 (초). 17분 영상도 6토막 → 듣기 약 3분
 
 const call = (method, path, body) =>
   fetch(BASE + path, method === "POST"
@@ -45,6 +45,17 @@ async function claim(id, claimTabId, scr) {
   await save();
   await chrome.tabs.update(tabId, { muted: true }).catch(() => {});
   setTimeout(() => chrome.tabs.remove(claimTabId).catch(() => {}), 300);
+  // 구석 창이 다른 창에 완전히 가려지면 크롬은 그것도 "안 보임"으로 쳐서 영상을 안 불러온다 →
+  // 2.5초 안에 영상을 못 찾으면 그때만 창을 앞으로 (토막 탭을 다 열고 나면 다시 최소화)
+  setTimeout(async () => {
+    await load();
+    const j = JOBS[id];
+    if (j && !j.probes.length) {
+      j.needFocus = true;
+      await save();
+      chrome.windows.update(j.windowId, { focused: true }).catch(() => {});
+    }
+  }, 2500);
 }
 
 async function plan(id) {
@@ -56,7 +67,7 @@ async function plan(id) {
   if (!best) return;
   j.planned = true;
   const d = best.duration;
-  const n = j.force || Math.max(1, Math.min(MAX_PARTS, Math.round(d / PART_MIN)));
+  const n = j.force || Math.max(1, Math.min(MAX_PARTS, Math.ceil(d / PART_MIN)));
   const segs = [];
   for (let k = 0; k < n; k++) segs.push([(d * k) / n, (d * (k + 1)) / n]);
   j.plan = { key: best.key, duration: d, title: j.title || best.title, segs };
@@ -65,7 +76,7 @@ async function plan(id) {
   j.tabs[best.tabId] = 0;                       // 처음 연 탭이 첫 구간
   await save();
   for (let k = 1; k < n; k++) {
-    await new Promise((r) => setTimeout(r, 1500));
+    await new Promise((r) => setTimeout(r, 1000));
     if (!JOBS[id]) return;
     await openPart(id, k);
   }
@@ -74,7 +85,7 @@ async function plan(id) {
 
 // 새 탭을 잠깐 앞에 보여 줘야 영상이 시작된다 → 다 열고 몇 초 뒤 창을 최소화
 async function hideSoon(id) {
-  await new Promise((r) => setTimeout(r, 4000));
+  await new Promise((r) => setTimeout(r, 3000));
   const j = JOBS[id];
   if (j) chrome.windows.update(j.windowId, { state: "minimized" }).catch(() => {});
 }
@@ -103,7 +114,7 @@ async function partFailed(id, tabId, msg) {
   await new Promise((r) => setTimeout(r, 5000));
   if (!JOBS[id]) return;
   // 최소화돼 있으면 새 탭 영상이 안 시작되니 잠깐 작게 되살림 (입력은 안 빼앗음)
-  await chrome.windows.update(JOBS[id].windowId, { state: "normal", focused: false }).catch(() => {});
+  await chrome.windows.update(JOBS[id].windowId, { state: "normal", focused: !!JOBS[id].needFocus }).catch(() => {});
   await openPart(id, part);
   await hideSoon(id);
 }
