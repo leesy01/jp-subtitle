@@ -274,9 +274,31 @@ def is_youtube(url):
     return bool(re.search(r"(^|\.)(youtube\.com|youtu\.be)/", re.sub(r"^https?://", "", url)))
 
 
+WEB_DIR = DATA_DIR / "web"
+
+
+def load_web_items():
+    """크롬으로 만든 자막 (주소만 넣기 · 크롬에서 직접) — 확장 프로그램이 쓰는 자막 파일에서 바로 읽는다."""
+    out = []
+    for p in WEB_DIR.glob("*.json"):
+        try:
+            with open(p, encoding="utf-8") as fh:
+                d = json.load(fh)
+        except Exception:
+            continue
+        out.append({"web": True, "id": "web-" + p.stem, "path": str(p), "url": d.get("url", ""),
+                    "title": d.get("title") or d.get("url") or "크롬 영상", "duration": d.get("duration", 0),
+                    "translated": d.get("translated", False), "partial": d.get("partial", False),
+                    "nlines": len(d.get("lines", [])), "created": d.get("created", p.stat().st_mtime)})
+    return out
+
+
 def item_files(item):
     """목록 한 줄에 딸린, 지워도 되는 파일들. 내 컴퓨터 영상으로 만든 건 자막만 (원래 영상은 절대 안 지움)."""
-    paths = (item.get("srt_path"),) if item.get("local") else (item.get("video_path"), item.get("srt_path"))
+    if item.get("web"):
+        paths = (item.get("path"),)
+    else:
+        paths = (item.get("srt_path"),) if item.get("local") else (item.get("video_path"), item.get("srt_path"))
     return [p for p in paths if p and os.path.exists(p)]
 
 
@@ -770,6 +792,7 @@ class App:
             self.play(job.video_path)
 
     def on_auto_done(self, d):
+        self.refresh_list()
         self.bar.set(1)
         self.set_steps("done")
         el = int(time.time() - self.started_at)
@@ -814,6 +837,7 @@ class App:
             self.set_progress_text(f"번역 {int(p * 100)}%")
 
     def on_web_done(self, d):
+        self.refresh_list()
         if self.busy:
             return
         self.bar.set(1)
@@ -843,11 +867,14 @@ class App:
         for w in self.list.winfo_children():
             w.destroy()
         f = self.f
-        items = [h for h in self.history if os.path.exists(h.get("video_path", ""))]
+        items = [h for h in self.history if os.path.exists(h.get("video_path", ""))] + load_web_items()
+        items.sort(key=lambda h: h.get("created", 0), reverse=True)
         sizes = {h["id"]: item_size(h) for h in items}
-        self.total_lbl.configure(text=f"{len(items)}개 · {fmt_size(sum(sizes.values()))}" if items else "")
+        total = sum(sizes.values())
+        self.total_lbl.configure(text=(f"{len(items)}개 · {fmt_size(total)}" if total > 1024 * 1024 else f"{len(items)}개")
+                                 if items else "")
         if not items:
-            ctk.CTkLabel(self.list, text="아직 만든 자막이 없어요.\n유튜브 링크를 붙여 넣거나, 영상 파일을 이 창에 끌어다 놓아 보세요.",
+            ctk.CTkLabel(self.list, text="아직 만든 자막이 없어요.\n영상 주소를 붙여 넣거나, 영상 파일을 이 창에 끌어다 놓아 보세요.",
                          font=f(12), text_color=C["sub"]).pack(pady=30)
             return
         has_key = self.has_translator()
@@ -860,12 +887,25 @@ class App:
                          anchor="w").pack(fill="x")
             lang = "한국어" if h.get("translated") else "일본어만"
             when = time.strftime("%m/%d %H:%M", time.localtime(h.get("created", 0)))
+            bkw = dict(height=30, font=f(11), fg_color=C["btn"], hover_color=C["btn_h"])
+            if h.get("web"):        # 크롬으로 만든 자막: 영상은 사이트에 있음 → 주소로 열기
+                lang = "번역 중" if h.get("partial") else lang
+                site = re.sub(r"^https?://(www\.)?", "", h["url"]).split("/")[0] or "크롬"
+                ctk.CTkLabel(left, text=f"{fmt_dur(h.get('duration'))} · 크롬 ({elide(site, 22)}) · {when} · {lang}",
+                             font=f(11), text_color=C["sub"] if h.get("translated") else C["warn"],
+                             anchor="w").pack(fill="x")
+                ctk.CTkButton(row, text="삭제", width=44, height=30, font=f(11), fg_color=C["btn"],
+                              hover_color="#5a2a2a", text_color="#f0a0a0",
+                              command=lambda it=h: self.confirm_delete(it)).pack(side="right", padx=(4, 0))
+                ctk.CTkButton(row, text="▶ 열기", width=64, command=lambda u=h["url"]: self.open_url(u),
+                              state="normal" if h["url"] else "disabled", **bkw).pack(side="right", padx=(4, 0))
+                ctk.CTkFrame(self.list, fg_color=C["line"], height=1).pack(fill="x", padx=4)
+                continue
             drive = os.path.splitdrive(h["video_path"])[0]
             where = f"내 영상 ({drive})" if h.get("local") else f"{fmt_size(sizes[h['id']])} ({drive})"
             ctk.CTkLabel(left, text=f"{fmt_dur(h.get('duration'))} · {where} · {when} · {lang}",
                          font=f(11), text_color=C["sub"] if h.get("translated") else C["warn"],
                          anchor="w").pack(fill="x")
-            bkw = dict(height=30, font=f(11), fg_color=C["btn"], hover_color=C["btn_h"])
             ctk.CTkButton(row, text="삭제", width=44, height=30, font=f(11), fg_color=C["btn"],
                           hover_color="#5a2a2a", text_color="#f0a0a0",
                           command=lambda it=h: self.confirm_delete(it)).pack(side="right", padx=(4, 0))
@@ -891,11 +931,12 @@ class App:
         x = self.root.winfo_rootx() + self.root.winfo_width() // 2 - 200
         y = self.root.winfo_rooty() + self.root.winfo_height() // 2 - 100
         w.geometry(f"400x200+{x}+{y}")
-        ctk.CTkLabel(w, text="이 자막을 지울까요?" if item.get("local") else "이 영상을 지울까요?", font=f(15, True), text_color=C["fg"], anchor="w").pack(
+        ctk.CTkLabel(w, text="이 자막을 지울까요?" if item.get("local") or item.get("web") else "이 영상을 지울까요?", font=f(15, True), text_color=C["fg"], anchor="w").pack(
             fill="x", padx=20, pady=(18, 4))
         ctk.CTkLabel(w, text=elide(item["title"], 44), font=f(12), text_color=C["sub"], anchor="w").pack(
             fill="x", padx=20)
-        text = ("만든 자막 파일만 지워요.\n원래 영상은 그대로 남아요." if item.get("local") else
+        text = ("만든 자막을 지워요. 그 페이지에서 자막이 더 안 나와요.\n영상은 사이트에 그대로 있어요." if item.get("web") else
+                "만든 자막 파일만 지워요.\n원래 영상은 그대로 남아요." if item.get("local") else
                 f"영상과 자막({fmt_size(item_size(item))})이 바로 지워져요.\n휴지통으로 가지 않아서 되돌릴 수 없어요.")
         msg = ctk.CTkLabel(w, text=text,
                            font=f(12), text_color=C["warn"], anchor="w", justify="left")
@@ -924,7 +965,7 @@ class App:
                 os.remove(p)
             except OSError:
                 left += 1
-        if not left:
+        if not left and not item.get("web"):
             try:
                 (JOBS_DIR / f"{item['id']}.json").unlink(missing_ok=True)
             except OSError:
@@ -945,6 +986,14 @@ class App:
             os.startfile(path)      # mp4 기본 앱(팟플레이어)이 같은 이름 .srt 를 같이 연다
         except Exception:
             log_error("play")
+
+    def open_url(self, url):
+        """크롬으로 만든 자막의 영상 페이지 열기 (열면 확장 프로그램이 자막을 띄움)."""
+        try:
+            if not open_in_chrome(url):
+                os.startfile(url)
+        except Exception:
+            log_error("open url")
 
     def show_in_folder(self, path):
         import subprocess
