@@ -246,37 +246,96 @@ def unload_model():
 def transcribe(audio, hint="", progress=None, cancel=None):
     model = get_model()
     duration = len(audio) / SAMPLE_RATE
-    segs, _info = model.transcribe(
-        audio, language="ja", beam_size=5, vad_filter=True,
-        condition_on_previous_text=False,       # 같은 말 반복(환각) 줄이기
-        initial_prompt=hint or None,            # 영상 제목 → 이름·한자(傷害/障害 같은 동음이의어) 힌트
-        # turbo 모델의 문장 시간은 1초 단위로 뭉개져 대사보다 최대 0.85초 일찍 뜸 →
-        # 단어마다 시간을 재서 첫 단어가 나올 때 띄운다
-        word_timestamps=True,
-    )
+    opts = dict(language="ja", beam_size=5,
+                condition_on_previous_text=False,       # 같은 말 반복(환각) 줄이기
+                initial_prompt=hint or None,            # 영상 제목 → 이름·한자(傷害/障害 같은 동음이의어) 힌트
+                # turbo 모델의 문장 시간은 1초 단위로 뭉개져 대사보다 최대 0.85초 일찍 뜸 →
+                # 단어마다 시간을 재서 첫 단어가 나올 때 띄운다
+                word_timestamps=True)
+    segs, _info = model.transcribe(audio, vad_filter=True, **opts)
     lines = []
     for s in segs:
         if cancel and cancel.is_set():
             raise Cancelled()
-        text = s.text.strip()
-        words = fix_words([w for w in (s.words or []) if w.word.strip()])
-        if text and _is_phantom(text, words, s, duration):
-            continue
-        if text:
-            start = words[0].start if words else s.start
-            end = words[-1].end if words else s.end
-            pause = any(b.start - a.end >= 0.8 or (b.word.startswith(" ") and b.start - start >= 1.0)
-                        for a, b in zip(words, words[1:]))
-            if words and (end - start > 7 or len(text) > 35 or pause):     # 긴 덩어리·중간에 쉰 줄은 나눔
-                for ws in split_words(words):
-                    t = "".join(w.word for w in ws).strip()
-                    if t:
-                        lines.append(Line(round(ws[0].start, 2), round(ws[-1].end, 2), t))
-            else:
-                lines.append(Line(round(start, 2), round(end, 2), text))
+        lines += _seg_lines(s, duration)
         if progress and duration:
-            progress("asr", min(1.0, s.end / duration), text)
+            progress("asr", min(1.0, s.end / duration), s.text.strip())
+
+    # 노래: 말소리 감지(VAD)는 반주 위의 노랫소리를 말로 안 봐서 통째로 버린다 →
+    # 소리는 큰데 자막이 하나도 안 나온 구간만 따로 잘라 감지 없이 다시 받아쓴다 (확신하는 줄만 남김)
+    for a, b in _missed_loud(audio, lines):
+        if cancel and cancel.is_set():
+            raise Cancelled()
+        clip = audio[int(a * SAMPLE_RATE):int(b * SAMPLE_RATE)]
+        segs, _info = model.transcribe(clip, vad_filter=False, **opts)
+        for s in segs:
+            if s.no_speech_prob < 0.6 and s.avg_logprob > -0.8 and s.compression_ratio < 2.4:
+                lines += [Line(round(l.start + a, 2), round(l.end + a, 2), l.ja)
+                          for l in _seg_lines(s, b - a, strict=True)]
+    lines.sort(key=lambda l: l.start)
     return tidy_lines(lines)
+
+
+def _ja(text):
+    """일본어 글자(가나·한자)가 있으면 True. 영어는 단어마다 띄어 쓰니 '띄어쓰기 = 구절 경계' 규칙을 안 씀."""
+    return any("\u3040" <= c <= "\u30ff" or "\u4e00" <= c <= "\u9fff" for c in text)
+
+
+def _phrase_break(w):
+    """Whisper 는 일본어에서 새 구절 앞에 띄어쓰기를 넣는다."""
+    return w.word.startswith(" ") and _ja(w.word)
+
+
+def _seg_lines(s, duration, strict=False):
+    """Whisper 구간 하나 → 자막 줄들 (긴 덩어리는 문장·쉼에서 나눔). strict: 단골 가짜 문장은 무조건 버림."""
+    text = s.text.strip()
+    words = fix_words([w for w in (s.words or []) if w.word.strip()])
+    if not text or _is_phantom(text, words, s, duration, strict):
+        return []
+    start = words[0].start if words else s.start
+    end = words[-1].end if words else s.end
+    pause = any(b.start - a.end >= 0.8 or (_phrase_break(b) and b.start - start >= 1.0)
+                for a, b in zip(words, words[1:]))
+    if words and (end - start > 7 or len(text) > 35 or pause):     # 긴 덩어리·중간에 쉰 줄은 나눔
+        out = []
+        for ws in split_words(words):
+            t = "".join(w.word for w in ws).strip()
+            if t:
+                out.append(Line(round(ws[0].start, 2), round(ws[-1].end, 2), t))
+        return out
+    return [Line(round(start, 2), round(end, 2), text)]
+
+
+def _missed_loud(audio, lines, min_len=5.0, chunk=28.0):
+    """소리가 큰데 자막 줄이 없는 구간 (노래 등). 0.5초 단위로 보고, 5초 이상 이어진 곳만.
+    Whisper 가 한 번에 듣는 30초보다 짧게 잘라 돌려준다."""
+    step = SAMPLE_RATE // 2
+    n = len(audio) // step
+    if n < 2:
+        return []
+    rms = np.sqrt(np.mean(audio[:n * step].reshape(n, step) ** 2, axis=1))
+    voiced = rms[rms > 0.003]
+    if not len(voiced):
+        return []
+    loud = rms > max(0.01, 0.25 * float(np.median(voiced)))
+    for l in lines:                                       # 이미 자막이 있는 곳 (앞뒤 0.5초 여유)
+        loud[max(0, int((l.start - 0.5) * 2)):int((l.end + 0.5) * 2) + 1] = False
+    runs, i = [], 0
+    while i < n:
+        if loud[i]:
+            j = i
+            while j < n and (loud[j] or (j + 2 < n and loud[j + 1:j + 3].any())):   # 1초 이하 틈은 이어 봄
+                j += 1
+            runs.append((i / 2, j / 2))
+            i = j
+        i += 1
+    out = []
+    for a, b in runs:
+        if b - a < min_len:
+            continue
+        k = max(1, int(np.ceil((b - a) / chunk)))
+        out += [(a + (b - a) * q / k, a + (b - a) * (q + 1) / k) for q in range(k)]
+    return out
 
 
 def fix_words(words):
@@ -286,11 +345,11 @@ def fix_words(words):
     mv = lambda w, **kw: dataclasses.replace(w, **kw) if dataclasses.is_dataclass(w) else w._replace(**kw)  # noqa: E731
     out = list(words)
     for i, w in enumerate(out):
-        short = len(w.word.strip()) <= 2
+        short = len(w.word.strip()) <= 2 and _ja(w.word)        # 일본어 한두 글자 (영어 'I' 등은 제외)
         nxt = out[i + 1] if i + 1 < len(out) else None
         if short and w.end - w.start > 1.0:                      # 한두 글자가 1초 넘게 → 침묵을 덮고 있음
             out[i] = w = mv(w, start=round(w.end - 0.3, 2))
-        if short and nxt and nxt.start - w.end >= 0.8 and (i == 0 or w.word.startswith(" ")
+        if short and nxt and nxt.start - w.end >= 0.8 and (i == 0 or _phrase_break(w)
                                                            or out[i - 1].word.strip()[-1:] in "。！？!?"):
             out[i] = mv(w, start=round(nxt.start - 0.3, 2), end=nxt.start)   # 새 문장 첫 글자 → 뒤 말에 붙임
     return out
@@ -309,7 +368,7 @@ def split_words(words):
         last = w.word.strip()[-1:]
         if ((last in "。！？!?♪" and w.end - cur[0].start >= 1.0 and len(t) >= 4)
                 or nxt.start - w.end >= 0.8
-                or (nxt.word.startswith(" ") and w.end - cur[0].start >= 1.0 and len(t) >= 4)   # Whisper 의 구절 경계
+                or (_phrase_break(nxt) and w.end - cur[0].start >= 1.0 and len(t) >= 4)   # Whisper 의 구절 경계
                 or (len(t) >= 40 and last in "、,")
                 or len(t) >= 70):
             chunks.append(cur)
@@ -324,12 +383,14 @@ PHANTOMS = ("ご視聴ありがとうございました", "ご視聴ありがと
             "お疲れ様でした", "最後までご覧いただき", "おやすみなさい")
 
 
-def _is_phantom(text, words, seg, duration):
+def _is_phantom(text, words, seg, duration, strict=False):
     """단골 가짜 문장인데 영상 맨 끝 1.5초 안이거나 확신도가 낮으면 지어낸 것으로 본다.
-    (진짜로 그렇게 말하는 영상도 있으니 문장만 보고 지우진 않는다)"""
+    (진짜로 그렇게 말하는 영상도 있으니 문장만 보고 지우진 않는다. strict: 노래 구간 다시 듣기 — 무조건 버림)"""
     t = text.replace(" ", "").replace("。", "").replace("！", "").replace("!", "")
     if not any(p in t for p in PHANTOMS) or len(t) > 30:
         return False
+    if strict:
+        return True
     start = words[0].start if words else seg.start
     if duration and start >= duration - 1.5:
         return True
