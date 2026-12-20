@@ -232,21 +232,33 @@ def transcribe(audio, hint="", progress=None, cancel=None):
         audio, language="ja", beam_size=5, vad_filter=True,
         condition_on_previous_text=False,       # 같은 말 반복(환각) 줄이기
         initial_prompt=hint or None,            # 영상 제목 → 이름·한자(傷害/障害 같은 동음이의어) 힌트
+        # turbo 모델의 문장 시간은 1초 단위로 뭉개져 대사보다 최대 0.85초 일찍 뜸 →
+        # 단어마다 시간을 재서 첫 단어가 나올 때 띄운다
+        word_timestamps=True,
     )
     lines = []
     for s in segs:
         if cancel and cancel.is_set():
             raise Cancelled()
         text = s.text.strip()
+        words = [w for w in (s.words or []) if w.word.strip()]
         if text:
-            lines.append(Line(round(s.start, 2), round(s.end, 2), text))
+            start = words[0].start if words else s.start
+            end = words[-1].end if words else s.end
+            lines.append(Line(round(start, 2), round(end, 2), text))
         if progress and duration:
             progress("asr", min(1.0, s.end / duration), text)
     return tidy_lines(lines)
 
 
+LINGER = 0.6        # 말이 끝난 뒤 자막을 더 보여 주는 시간 (읽을 틈)
+MIN_SHOW = 1.0      # 자막이 최소로 떠 있는 시간
+GAP = 0.05          # 다음 자막과 사이
+
+
 def tidy_lines(lines):
-    """같은 줄 연속 반복 제거, 너무 짧게 붙은 조각은 앞 줄에 합치기."""
+    """같은 줄 연속 반복 제거, 너무 짧게 붙은 조각은 앞 줄에 합치기,
+    시작은 말 시작 그대로 두고 끝만 읽을 틈만큼 늘린다 (다음 자막과 안 겹치게)."""
     out = []
     for ln in lines:
         if out and ln.ja == out[-1].ja:
@@ -257,16 +269,10 @@ def tidy_lines(lines):
             out[-1].end = ln.end
             continue
         out.append(ln)
-    # 자막이 다음 줄과 겹치지 않게, 너무 짧게 뜨지 않게
-    for a, b in zip(out, out[1:]):
-        if a.end > b.start:
-            a.end = b.start
-    for a in out:
-        if a.end - a.start < 1.0:
-            a.end = a.start + 1.0
-    for a, b in zip(out, out[1:]):
-        if a.end > b.start:
-            a.end = max(a.start + 0.3, b.start - 0.01)
+    for i, a in enumerate(out):
+        nxt = out[i + 1].start - GAP if i + 1 < len(out) else float("inf")
+        want = max(a.end + LINGER, a.start + MIN_SHOW)
+        a.end = round(max(min(want, nxt), min(a.end, nxt), a.start + 0.3), 2)
     return out
 
 
