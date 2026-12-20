@@ -23,12 +23,21 @@ const jobOfTab = (tabId) => {
   return [null, null];
 };
 
-async function claim(id, claimTabId) {
+async function claim(id, claimTabId, scr) {
   await load();
   if (JOBS[id]) return;
   const info = await call("GET", "/auto/info?id=" + id);
   if (!info || !info.ok) return;
-  const win = await chrome.windows.create({ url: info.url, state: "minimized", focused: false });
+  // 처음부터 최소화하면 크롬이 영상 불러오기를 미룬다 (한 번도 보인 적 없는 탭) →
+  // 화면 구석에 작게, 입력은 안 빼앗게 열었다가 토막마다 영상이 시작되면 최소화
+  // (창이 화면 밖이면 크롬이 만들기를 거부하므로 화면 안 오른쪽 아래)
+  const W = 420, H = 260, s = scr && scr.w ? scr : { w: 1280, h: 720, x: 0, y: 0 };
+  const win = await chrome.windows.create({ url: info.url, state: "normal", focused: false, width: W, height: H,
+    left: Math.round(s.x + s.w - W), top: Math.round(s.y + s.h - H) }).catch(() => null);
+  if (!win) {
+    await call("POST", "/auto/fail", { id, msg: "크롬에서 듣는 창을 열지 못했어요." });
+    return;
+  }
   const tabId = win.tabs[0].id;
   await chrome.tabs.update(tabId, { muted: true }).catch(() => {});
   JOBS[id] = { url: info.url, windowId: win.id, tabs: { [tabId]: -1 }, probes: [], planned: false,
@@ -59,12 +68,22 @@ async function plan(id) {
     if (!JOBS[id]) return;
     await openPart(id, k);
   }
+  await hideSoon(id);
+}
+
+// 새 탭을 잠깐 앞에 보여 줘야 영상이 시작된다 → 다 열고 몇 초 뒤 창을 최소화
+async function hideSoon(id) {
+  await new Promise((r) => setTimeout(r, 4000));
+  const j = JOBS[id];
+  if (j) chrome.windows.update(j.windowId, { state: "minimized" }).catch(() => {});
 }
 
 async function openPart(id, k) {
   const j = JOBS[id];
-  const t = await chrome.tabs.create({ windowId: j.windowId, url: j.url, active: false }).catch(() => null);
-  if (!t) return fail(id, "나눠 듣는 탭을 열지 못했어요.");
+  let why = "";
+  const t = await chrome.tabs.create({ windowId: j.windowId, url: j.url, active: true })
+    .catch((e) => { why = String(e && e.message || e); return null; });
+  if (!t) return fail(id, "나눠 듣는 탭을 열지 못했어요. (" + why + ")");
   await chrome.tabs.update(t.id, { muted: true }).catch(() => {});
   j.tabs[t.id] = k;
   await save();
@@ -81,7 +100,11 @@ async function partFailed(id, tabId, msg) {
   await save();
   chrome.tabs.remove(tabId).catch(() => {});
   await new Promise((r) => setTimeout(r, 5000));
-  if (JOBS[id]) await openPart(id, part);
+  if (!JOBS[id]) return;
+  // 최소화돼 있으면 새 탭 영상이 안 시작되니 잠깐 작게 되살림 (입력은 안 빼앗음)
+  await chrome.windows.update(JOBS[id].windowId, { state: "normal", focused: false }).catch(() => {});
+  await openPart(id, part);
+  await hideSoon(id);
 }
 
 async function fail(id, msg) {
@@ -117,7 +140,7 @@ chrome.runtime.onMessage.addListener((m, sender, send) => {
     return true;
   }
   if (m && m.type === "autoClaim" && tabId != null) {
-    claim(m.id, tabId).then(() => send({ ok: true }));
+    claim(m.id, tabId, m.screen).then(() => send({ ok: true }));
     return true;
   }
   if (m && m.type === "autoRole" && tabId != null) {

@@ -736,7 +736,9 @@
   async function autoMain() {
     // 앱이 크롬에 연 넘겨받기 페이지 → 확장 프로그램이 작업을 맡음
     if (location.host === "127.0.0.1:47321" && location.pathname.startsWith("/auto/")) {
-      if (window === top) msg({ type: "autoClaim", id: location.pathname.split("/")[2] });
+      const s = window.screen;      // 듣는 창을 이 화면 오른쪽 아래 구석에 놓으려고
+      if (window === top) msg({ type: "autoClaim", id: location.pathname.split("/")[2],
+        screen: { w: s.availWidth, h: s.availHeight, x: s.availLeft || 0, y: s.availTop || 0 } });
       return;
     }
     let role = await msg({ type: "autoRole" });
