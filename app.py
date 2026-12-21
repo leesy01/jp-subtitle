@@ -761,7 +761,12 @@ class App:
         self.set_steps(stage)
         el = int(time.time() - self.started_at)
         if stage == "asr" and msg and p > 0:
-            self.set_progress_text(f"받아쓰기 {int(p * 100)}%  ·  {el}초\n「{elide(msg, 60)}」")
+            if engine.DEVICE == "cpu":      # 그래픽카드 없이 받아쓰면 15배쯤 느림 → 까닭을 보여 줌
+                self.note_cpu()
+                self.set_progress_text(f"받아쓰기 {int(p * 100)}%  ·  {el}초  ·  CPU 로 받아쓰는 중 (느림)\n"
+                                       f"{elide(engine.DEVICE_WHY, 70)}")
+            else:
+                self.set_progress_text(f"받아쓰기 {int(p * 100)}%  ·  {el}초\n「{elide(msg, 60)}」")
         elif stage == "translate" and msg and p > 0:
             self.set_progress_text(f"번역 {int(p * 100)}%  ·  {el}초\n「{elide(msg, 60)}」")
         elif stage == "audio" and self.auto_job:
@@ -772,6 +777,18 @@ class App:
             self.set_progress_text(f"소리 받는 중… {int(p * 100)}%  ·  {el}초")
         elif msg:
             self.set_progress_text(f"{msg}  ·  {el}초")
+
+    def note_cpu(self):
+        """CPU 로 돈다는 걸 errors.txt 에 한 번 남김 (친구 PC 에서 왜 느린지 알 수 있게)."""
+        if getattr(self, "_cpu_noted", False):
+            return
+        self._cpu_noted = True
+        try:
+            DATA_DIR.mkdir(parents=True, exist_ok=True)
+            with open(ERROR_LOG, "a", encoding="utf-8") as f:
+                f.write(f"--- {time.strftime('%Y-%m-%d %H:%M:%S')} 받아쓰기를 CPU 로 함 (느림)\n{engine.DEVICE_WHY}\n\n")
+        except Exception:
+            pass
 
     def on_done(self, job):
         vid = job.video_id or str(int(job.created))

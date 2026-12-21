@@ -6,6 +6,7 @@ import glob
 import json
 import os
 import re
+import shutil
 import site
 import subprocess
 import threading
@@ -221,15 +222,32 @@ _model_lock = threading.Lock()
 ASR_LOCK = threading.Lock()     # 받아쓰기는 한 번에 하나 (링크 작업 · 크롬 작업이 같은 그래픽카드를 씀)
 
 
+DEVICE = ""          # 받아쓰기에 쓰는 장치: "cuda" / "cpu" (모델을 불러오기 전엔 "")
+DEVICE_WHY = ""      # CPU 로 돌 때 그래픽카드를 못 쓴 까닭 (화면·errors.txt 에 보여 줌)
+
+
+def _gpu_reason(err):
+    """그래픽카드를 못 쓴 까닭을 사람이 알아듣게."""
+    smi = shutil.which("nvidia-smi") or (os.path.exists(r"C:\Windows\System32\nvidia-smi.exe") and "nvidia-smi")
+    if not smi:
+        return "엔비디아(NVIDIA) 그래픽카드나 그 드라이버가 없어요"
+    msg = str(err).strip().splitlines()[0][:160] if str(err).strip() else type(err).__name__
+    if "driver" in msg.lower() or "insufficient" in msg.lower():
+        return f"그래픽카드 드라이버가 오래됐어요 — 엔비디아 드라이버를 최신으로 업데이트해 주세요 ({msg})"
+    return f"그래픽카드 준비 실패: {msg}"
+
+
 def get_model():
-    global _model
+    global _model, DEVICE, DEVICE_WHY
     with _model_lock:
         if _model is None:
             from faster_whisper import WhisperModel
             try:
                 _model = WhisperModel(MODEL_NAME, device="cuda", compute_type="float16")
-            except Exception:
-                # 그래픽카드를 못 쓰면 CPU 로 (많이 느림)
+                DEVICE, DEVICE_WHY = "cuda", ""
+            except Exception as e:
+                # 그래픽카드를 못 쓰면 CPU 로 (2시간 영상 50분쯤 — 그래픽카드의 15배 느림)
+                DEVICE, DEVICE_WHY = "cpu", _gpu_reason(e)
                 _model = WhisperModel(MODEL_NAME, device="cpu", compute_type="int8")
         return _model
 
