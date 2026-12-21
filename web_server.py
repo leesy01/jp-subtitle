@@ -190,10 +190,10 @@ class WebSubServer:
         except Exception:
             return None
 
-    def save_subs(self, sess, lines, translated, partial=False, warn=""):
+    def save_subs(self, sess, lines, translated, partial=False, warn="", note=""):
         """warn: 번역이 중간에 멈췄거나 빠진 줄이 있을 때 까닭 (확장 프로그램·앱 목록이 그대로 보여 줌)."""
         data = {"key": sess.key, "title": sess.title, "url": sess.url, "duration": sess.duration,
-                "translated": translated, "partial": partial, "warn": warn, "created": time.time(),
+                "translated": translated, "partial": partial, "warn": warn, "note": note, "created": time.time(),
                 "lines": [{"s": l.start, "e": l.end, "ja": l.ja, "ko": l.ko} for l in lines]}
         p = key_file(self.store_dir, sess.key)
         tmp = p.with_suffix(".tmp")
@@ -356,8 +356,10 @@ class WebSubServer:
                 def tprog(_st, p, m):
                     sess.progress = p
                     if p == 0 and m:            # 내 컴퓨터 번역: 처음엔 모델 받는 중·불러오는 중
-                        sess.message = m
-                        self.notify("web", {"title": sess.title, "stage": "translate", "p": 0, "msg": m})
+                        if m != sess.message:   # 확장 프로그램에도 (받는 데 5분 넘게 걸려도 멈췄다고 보지 않게)
+                            sess.message = m
+                            self.save_subs(sess, lines, False, partial=True, note=m)
+                            self.notify("web", {"title": sess.title, "stage": "translate", "p": 0, "msg": m})
                         return
                     sess.message = "번역 중…"
                     self.save_subs(sess, lines, False, partial=True)
@@ -479,7 +481,9 @@ class WebSubServer:
                 def tprog(_st, p, m):
                     job.progress = p
                     if p == 0 and m:            # 내 컴퓨터 번역: 처음엔 모델 받는 중·불러오는 중
-                        job.message = m
+                        if m != job.message:
+                            job.message = m
+                            self.save_subs(job, lines, False, partial=True, note=m)
                         return
                     job.message = "번역 중…"
                     self.save_subs(job, lines, False, partial=True)
@@ -555,7 +559,7 @@ class WebSubServer:
                 return {"status": "none"}
             mode = self.get_srt_mode()
             return {"status": "ready", "translated": d.get("translated", False), "partial": d.get("partial", False),
-                    "warn": d.get("warn", ""), "mode": mode,
+                    "warn": d.get("warn", ""), "note": d.get("note", ""), "mode": mode,
                     "lines": d["lines"]}
         if path == "/start" and method == "POST":
             for s in list(self.sessions.values()):          # 같은 영상 예전 세션은 정리 (나눠 듣기 구간끼리는 빼고)

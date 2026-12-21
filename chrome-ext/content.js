@@ -606,6 +606,12 @@
           this.updateCues(s.lines, s.mode);
           if (!s.partial) { this.readyMsg = subsMsg(s) || "✔ 자막 준비 완료"; break; }
           const done = s.lines.filter((l) => (l.ko || "").trim()).length;
+          if (s.note && !done) {                              // 내 컴퓨터 번역: 처음엔 모델 받는 중·불러오는 중
+            still = Date.now();
+            this.readyMsg = s.note + " — 원문 자막은 지금 볼 수 있어요";
+            this.render();
+            continue;
+          }
           if (done !== lastDone) { lastDone = done; still = Date.now(); }
           if (Date.now() - still > 5 * 60 * 1000) {          // 5분 넘게 그대로 = 앱이 꺼졌거나 번역이 멈춤
             this.readyMsg = "번역이 멈춘 것 같아요 — 앱 목록에서 [번역] 을 누르면 남은 줄을 이어서 해요";

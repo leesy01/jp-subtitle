@@ -46,25 +46,46 @@ def installed():
 
 
 def _download(url, dest, size, done_before, progress, cancel):
+    """.part 에 받는다. 끊겼다가 다시 하면 받은 데까지 이어서 (Range)."""
     part = dest.with_name(dest.name + ".part")
-    req = urllib.request.Request(url, headers={"User-Agent": "jp-subtitle"})
-    with urllib.request.urlopen(req, timeout=60) as r, open(part, "wb") as f:
+    got = part.stat().st_size if part.exists() else 0
+    if got > size:
+        part.unlink()
         got = 0
-        while True:
-            if cancel is not None and cancel.is_set():
-                raise Cancelled()
-            buf = r.read(1 << 20)
-            if not buf:
-                break
-            f.write(buf)
-            got += len(buf)
-            if progress:
-                p = (done_before + got) / TOTAL_BYTES
-                progress("translate", 0.0, f"번역 모델 처음 받는 중… {p * 100:.0f}% "
-                                           f"({(done_before + got) / 1e9:.1f} / {TOTAL_BYTES / 1e9:.1f}GB, 한 번만)")
+    for attempt in range(4):        # 중간에 끊기면 잠깐 쉬고 이어서
+        if got < size:
+            req = urllib.request.Request(url, headers={"User-Agent": "jp-subtitle", "Range": f"bytes={got}-"})
+            try:
+                with urllib.request.urlopen(req, timeout=60) as r:
+                    if got and r.status != 206:     # 이어받기를 안 해 주면 처음부터
+                        got = 0
+                    with open(part, "ab" if got else "wb") as f:
+                        while True:
+                            if cancel is not None and cancel.is_set():
+                                raise Cancelled()
+                            buf = r.read(1 << 20)
+                            if not buf:
+                                break
+                            f.write(buf)
+                            got += len(buf)
+                            if progress:
+                                p = (done_before + got) / TOTAL_BYTES
+                                progress("translate", 0.0,
+                                         f"번역 모델 처음 받는 중… {p * 100:.0f}% "
+                                         f"({(done_before + got) / 1e9:.1f} / {TOTAL_BYTES / 1e9:.1f}GB, 한 번만)")
+            except (OSError, ValueError):
+                if attempt == 3:
+                    raise
+                time.sleep(3 * (attempt + 1))
+                continue
+        if got == size:
+            break
+        if got > size:
+            part.unlink(missing_ok=True)
+            got = 0
     if got != size:
-        part.unlink(missing_ok=True)
-        raise TranslateError("번역 모델을 다 받지 못했어요. 인터넷을 확인하고 다시 해 주세요.", retry=True)
+        raise TranslateError("번역 모델을 다 받지 못했어요. 인터넷을 확인하고 다시 해 주세요 (받은 데까지는 남아 있어요).",
+                             retry=True)
     os.replace(part, dest)
 
 
@@ -106,10 +127,10 @@ class _Server:
 
     def __init__(self):
         self.port = _free_port()
-        self.proc = None
+        self.proc = self.log = None
 
     def __enter__(self):
-        log = open(HOME / "server.log", "w", encoding="utf-8", errors="replace")
+        self.log = log = open(HOME / "server.log", "w", encoding="utf-8", errors="replace")
         self.proc = subprocess.Popen(
             [str(SERVER), "-m", str(MODEL), "--host", "127.0.0.1", "--port", str(self.port),
              "-c", str(2048 * PARALLEL), "-np", str(PARALLEL), "--jinja", "--no-webui"],
@@ -137,6 +158,8 @@ class _Server:
                 self.proc.wait(10)
             except subprocess.TimeoutExpired:
                 self.proc.kill()
+        if getattr(self, "log", None):
+            self.log.close()
 
     def ask(self, content):
         body = {"messages": [{"role": "user", "content": content}], "max_tokens": 256, **SAMPLING}
