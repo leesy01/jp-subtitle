@@ -242,12 +242,19 @@ def get_model():
     with _model_lock:
         if _model is None:
             from faster_whisper import WhisperModel
-            try:
-                _model = WhisperModel(MODEL_NAME, device="cuda", compute_type="float16")
-                DEVICE, DEVICE_WHY = "cuda", ""
-            except Exception as e:
+            err = None
+            # GTX 10xx(파스칼)처럼 float16 을 못 하는 그래픽카드는 float16 에서 오류 → 예전엔 바로 CPU 로 떨어졌음.
+            # int8 은 GTX 10xx 도 됨 (정확도 거의 같음)
+            for ct in ("float16", "int8_float16", "int8", "float32"):
+                try:
+                    _model = WhisperModel(MODEL_NAME, device="cuda", compute_type=ct)
+                    DEVICE, DEVICE_WHY = "cuda", ""
+                    break
+                except Exception as e:      # noqa: BLE001
+                    err = err or e
+            if _model is None:
                 # 그래픽카드를 못 쓰면 CPU 로 (2시간 영상 50분쯤 — 그래픽카드의 15배 느림)
-                DEVICE, DEVICE_WHY = "cpu", _gpu_reason(e)
+                DEVICE, DEVICE_WHY = "cpu", _gpu_reason(err)
                 _model = WhisperModel(MODEL_NAME, device="cpu", compute_type="int8")
         return _model
 
