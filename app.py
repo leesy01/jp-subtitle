@@ -1136,7 +1136,10 @@ class App:
         if getattr(self, "gloss_win", None) and self.gloss_win.exists():
             self.gloss_win.win.lift()
             return
-        self.gloss_win = editor.GlossaryWindow(self.root, C, FONT)
+        def on_term(ja, ko):        # 고치기 창이 열려 있으면 그 이름이 나온 줄을 바로 다시 번역
+            ed = getattr(self, "edit_win", None)
+            return ed.apply_term(ja, ko) if ed is not None and ed.exists() else 0
+        self.gloss_win = editor.GlossaryWindow(self.root, C, FONT, on_term)
 
     def open_editor(self, item):
         """자막 고치기: 고친 줄은 자막 파일에 바로 쓰고 번역 기억에 남긴다."""

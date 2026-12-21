@@ -57,7 +57,7 @@ class EditorWindow(_Win):
                       hover_color=C["btn_h"], command=open_glossary).pack(side="right")
         ctk.CTkLabel(w, text="이상한 번역을 고쳐 [저장]을 누르면 자막에 바로 반영되고, 다음 번역부터 똑같은 줄은 고친 대로 옮겨요.\n"
                             "[다시] 를 누르면 그 줄을 다르게 번역해 봐요 (여러 번 눌러도 돼요). "
-                            "이름 표기는 [용어집]에 (예: ほしこ → 호시코).",
+                            "이름 표기는 [용어집]에 정하면 이 창에서 그 이름이 나온 줄을 바로 다시 번역해요.",
                      font=f(11), text_color=C["sub"], justify="left", anchor="w").pack(fill="x", padx=18)
 
         srow = ctk.CTkFrame(w, fg_color="transparent")
@@ -149,6 +149,50 @@ class EditorWindow(_Win):
         except Exception:
             pass
 
+    def apply_term(self, ja, ko):
+        """용어집에 정한 이름이 나온 줄을 새 표기로 다시 번역해 칸에 넣는다 (저장은 [저장]). 다시 번역할 줄 수를 돌려준다."""
+        import local_mt
+        if not self.exists() or not local_mt.installed():
+            return 0
+        self._collect()
+        idx = [i for i, l in enumerate(self.lines) if ja in l.ja]
+        if not idx:
+            return 0
+        self.status.configure(text=f"「{ja}」 → {ko}: 이 이름이 나온 {len(idx)}줄을 다시 번역하는 중…",
+                              text_color=self.C["sub"])
+
+        def run():
+            tmp = [engine.Line(self.lines[i].start, self.lines[i].end, self.lines[i].ja, "") for i in idx]
+            try:
+                local_mt.LocalTranslator().translate(tmp)
+                err = ""
+            except Exception as ex:     # noqa: BLE001
+                err = str(ex)
+
+            def done():
+                if not self.exists():
+                    return
+                if err:
+                    self.status.configure(text=f"다시 번역하지 못했어요. {err}", text_color=self.C["bad"])
+                    return
+                self._collect()
+                changed = 0
+                for i, t in zip(idx, tmp):
+                    new = (t.ko or "").strip()
+                    if new and new != self.edits.get(i, self.lines[i].ko or "").strip():
+                        self.edits[i] = new
+                        changed += 1
+                self.q.delete(0, "end")
+                self.q.insert(0, ja)            # 바뀐 줄을 바로 보이게 그 이름으로 찾아 둠
+                self.view = [i for i, l in enumerate(self.lines) if ja in l.ja]
+                self.page = 0
+                self._show()
+                self.status.configure(text=f"✔ 「{ja}」 → {ko}: {changed}줄을 새 표기로 다시 번역했어요 (노란 테두리). "
+                                           "확인하고 [저장]을 눌러 주세요.", text_color=self.C["ok"])
+            self.win.after(0, done)
+        threading.Thread(target=run, daemon=True).start()
+        return len(idx)
+
     def _retranslate(self, i, e, b):
         """[다시]: 그 줄을 다시 번역해 칸에 넣는다 (저장은 [저장] 을 눌러야). 번역 프로그램이 꺼져 있으면 처음엔 10~30초."""
         import local_mt
@@ -223,7 +267,9 @@ class EditorWindow(_Win):
 class GlossaryWindow(_Win):
     """용어집: 사용자가 정한 표기 + 예전 번역에서 모은 표기. 고치면 사용자가 정한 표기가 된다."""
 
-    def __init__(self, parent, C, font):
+    def __init__(self, parent, C, font, on_term=None):
+        """on_term(ja, ko): 표기를 정하면 불림 (열려 있는 고치기 창이 그 이름이 나온 줄을 다시 번역)."""
+        self.on_term = on_term
         w = self._make(parent, C, font, "용어집", "640x640")
         f = self.f
         self.mem = engine.memory()
@@ -305,6 +351,11 @@ class GlossaryWindow(_Win):
         self.status.configure(text=f"✔ {ja} → {ko.strip()} 로 정했어요." if ko.strip() else f"✔ {ja} 를 지웠어요.",
                               text_color=self.C["ok"])
         self.show()
+        if ko.strip() and self.on_term:
+            n = self.on_term(ja.strip(), ko.strip())
+            if n:
+                self.status.configure(text=f"✔ {ja} → {ko.strip()} 로 정했어요. 고치기 창에서 이 이름이 나온 {n}줄을 "
+                                           "다시 번역하고 있어요.", text_color=self.C["ok"])
 
     def add(self):
         ja, ko = self.new_ja.get().strip(), self.new_ko.get().strip()
