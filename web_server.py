@@ -353,8 +353,13 @@ class WebSubServer:
                 self.save_subs(sess, lines, False, partial=True)
                 sess.status, sess.progress, sess.message = "translate", 0.0, "번역 중…"
 
-                def tprog(_st, p, _m):
+                def tprog(_st, p, m):
                     sess.progress = p
+                    if p == 0 and m:            # 내 컴퓨터 번역: 처음엔 모델 받는 중·불러오는 중
+                        sess.message = m
+                        self.notify("web", {"title": sess.title, "stage": "translate", "p": 0, "msg": m})
+                        return
+                    sess.message = "번역 중…"
                     self.save_subs(sess, lines, False, partial=True)
                     self.notify("web", {"title": sess.title, "stage": "translate", "p": p})
                 try:
@@ -471,8 +476,12 @@ class WebSubServer:
                 self.save_subs(job, lines, False, partial=True)
                 job.status, job.progress, job.message = "translate", 0.0, "번역 중…"
 
-                def tprog(_st, p, _m):
+                def tprog(_st, p, m):
                     job.progress = p
+                    if p == 0 and m:            # 내 컴퓨터 번역: 처음엔 모델 받는 중·불러오는 중
+                        job.message = m
+                        return
+                    job.message = "번역 중…"
                     self.save_subs(job, lines, False, partial=True)
                 try:
                     tr.translate(lines, tprog, job.cancel)

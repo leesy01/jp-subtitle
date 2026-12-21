@@ -55,7 +55,8 @@ ERROR_LOG = DATA_DIR / "errors.txt"
 DEFAULT_CONFIG = {
     "deepl_key": "",
     "claude_key": "",
-    "translator": "sub",       # sub = Claude 내 구독(Claude Code), claude = Claude API 키, deepl = DeepL
+    "translator": "local",     # local = 내 컴퓨터(Hy-MT3, 무료), sub = Claude 내 구독(Claude Code), claude = API 키, deepl
+    "translator_v2": False,    # 한 번만: 예전 설정(Claude 구독 등)을 내 컴퓨터 번역으로 바꿨는지
     "out_dir": r"D:\Videos\자막영상" if os.path.isdir("D:\\") else str(Path.home() / "Videos" / "자막영상"),
     "srt_mode": "ko",          # ko = 한국어만, both = 한국어 + 일본어 원문
     "auto_open": True,
@@ -107,6 +108,11 @@ def load_config():
     for k in DEFAULT_CONFIG:
         if k in data:
             cfg[k] = data[k]
+    if not cfg.get("translator_v2"):
+        # 2026-12-21: 기본 번역을 '내 컴퓨터(무료·한도 없음)' 로 — Claude 구독 없이도 쓰게. 설정에서 다시 고를 수 있음
+        cfg["translator"], cfg["translator_v2"] = "local", True
+        if data:
+            save_json(CONFIG_PATH, cfg)
     return cfg
 
 
@@ -592,6 +598,8 @@ class App:
             log_error("open_out_dir")
 
     def has_translator(self):
+        if self.cfg["translator"] == "local":
+            return True             # 처음 번역할 때 모델을 받는다
         if self.cfg["translator"] == "sub":
             return bool(engine.find_claude_cli())
         if self.cfg["translator"] == "claude":
@@ -601,6 +609,9 @@ class App:
     def translator(self):
         if not self.has_translator():
             return None
+        if self.cfg["translator"] == "local":
+            import local_mt
+            return local_mt.LocalTranslator()
         if self.cfg["translator"] == "sub":
             return engine.ClaudeSubTranslator()
         if self.cfg["translator"] == "claude":
@@ -705,7 +716,7 @@ class App:
             elif st in ("queued", "asr"):
                 self.q.put(("progress", ("asr", job.progress, job.message or "받아쓰기 준비 중…", title)))
             elif st == "translate":
-                self.q.put(("progress", ("translate", job.progress, "번역 중…", title)))
+                self.q.put(("progress", ("translate", job.progress, job.message or "번역 중…", title)))
             elif st == "ready":
                 self.q.put(("auto_done", {"url": url, "lines": job.nlines, "translated": job.translated,
                                           "warn": job.message, "title": title}))
@@ -909,7 +920,7 @@ class App:
             self.set_progress_text(f"받아쓰기 {int(p * 100)}%" + (f"\n「{elide(msg, 60)}」" if msg and p > 0 else ""))
         elif d["stage"] == "translate":
             self.bar.set(0.9 + 0.1 * p)
-            self.set_progress_text(f"번역 {int(p * 100)}%")
+            self.set_progress_text(d.get("msg") if p == 0 and d.get("msg") else f"번역 {int(p * 100)}%")
 
     def on_web_done(self, d):
         self.refresh_list()
@@ -1179,7 +1190,7 @@ class App:
         f = self.f
         w = self.set_win = ctk.CTkToplevel(self.root, fg_color=C["bg"])
         w.title("설정")
-        w.geometry("520x540")
+        w.geometry("600x560")
         w.transient(self.root)
         w.after(100, w.focus)
 
@@ -1188,14 +1199,17 @@ class App:
                 fill="x", padx=20, pady=(16, 4))
 
         section("번역")
-        tr_names = {"Claude (내 구독)": "sub", "Claude API 키": "claude", "DeepL": "deepl"}
+        tr_names = {"내 컴퓨터 (무료)": "local", "Claude (내 구독)": "sub", "Claude API 키": "claude", "DeepL": "deepl"}
         tr_var = ctk.StringVar(value=next(k for k, v in tr_names.items() if v == self.cfg["translator"]))
-        keys = {"sub": "", "claude": self.cfg["claude_key"], "deepl": self.cfg["deepl_key"]}
+        keys = {"local": "", "sub": "", "claude": self.cfg["claude_key"], "deepl": self.cfg["deepl_key"]}
+        keyless = ("local", "sub")
         cur = {"v": self.cfg["translator"]}
         krow = ctk.CTkFrame(w, fg_color="transparent")
         key = ctk.CTkEntry(krow, height=34, font=f(12), show="•", fg_color=C["card"], border_color=C["line"])
         key_status = ctk.CTkLabel(w, text="", font=f(11), text_color=C["sub"], anchor="w", justify="left")
         helps = {
+            "local": ("", "이 컴퓨터 그래픽카드로 번역해요 (Hy-MT3 7B · 무료 · 한도 없음 · 인터넷 필요 없음).\n"
+                          "처음 한 번 약 6GB 를 받아요 · [확인] 을 누르면 받고 한 줄 시험 번역해요."),
             "sub": ("", "지금 쓰는 Claude 구독으로 번역해요 (Sonnet 5.5, 추가 결제 없음).\n"
                         "Claude 사용량 한도를 같이 써요 · [확인] 을 누르면 한 줄 시험 번역해요."),
             "claude": ("Claude API 키 (sk-ant-…)",
@@ -1206,7 +1220,7 @@ class App:
         }
 
         def show_key(which, first=False):
-            if not first and cur["v"] != "sub":
+            if not first and cur["v"] not in keyless:
                 keys[cur["v"]] = key.get().strip()
             key.configure(state="normal")
             cur["v"] = which
@@ -1214,7 +1228,7 @@ class App:
             if keys[which]:
                 key.insert(0, keys[which])
             key.configure(placeholder_text=helps[which][0] or " ")
-            if which == "sub":
+            if which in keyless:
                 key.pack_forget()
             elif not key.winfo_manager():
                 key.pack(side="left", fill="x", expand=True, before=check_btn)
@@ -1229,14 +1243,21 @@ class App:
         def check_key():
             k = key.get().strip()
             which = cur["v"]
-            if not k and which != "sub":
+            if not k and which not in keyless:
                 key_status.configure(text="키를 먼저 넣어 주세요.", text_color=C["warn"])
                 return
             key_status.configure(text="확인 중…", text_color=C["sub"])
 
             def run():
                 try:
-                    if which == "sub":
+                    if which == "local":
+                        import local_mt
+
+                        def prog(_st, _p, m):
+                            w.after(0, lambda: key_status.configure(text=m, text_color=C["sub"]))
+                        name = local_mt.LocalTranslator().check(prog)
+                        msg = (f"✔ 돼요. {name}", C["ok"])
+                    elif which == "sub":
                         name = engine.ClaudeSubTranslator().check()
                         msg = (f"✔ 돼요. {name} 로 번역해요.", C["ok"])
                     elif which == "claude":
@@ -1283,7 +1304,7 @@ class App:
                         fg_color=C["accent"]).pack(anchor="w", padx=24, pady=3)
 
         def save():
-            if cur["v"] != "sub":
+            if cur["v"] not in keyless:
                 keys[cur["v"]] = key.get().strip()
             self.cfg.update(deepl_key=keys["deepl"], claude_key=keys["claude"], translator=cur["v"], out_dir=out_dir["v"], srt_mode=mode.get(),
                             auto_open=bool(auto.get()))

@@ -114,8 +114,8 @@ Say " [4/5] 바탕화면에 '자막 메이커' 바로가기를 만들었어요" 
 Say ''
 $Claude = Join-Path $env:USERPROFILE '.local\bin\claude.exe'
 if (-not (Test-Path $Claude)) {
-    Say ' [5/5] 번역에 쓸 Claude Code 가 없어요.' Yellow
-    Say '       Claude 유료 구독(Pro 이상)이 있으면 Y, 없으면 N (나중에 DeepL 키로도 번역할 수 있어요)'
+    Say ' [5/5] 번역은 기본으로 내 컴퓨터 그래픽카드로 해요 (무료, 한도 없음).' Yellow
+    Say '       Claude 유료 구독이 있고 Claude 로 번역하고 싶을 때만 Y, 아니면 N'
     $a = if ($Test) { 'N' } else { Read-Host '  Claude Code 를 설치할까요? (Y/N)' }
     if ($a -match '^[yYㅛ]') {
         powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://claude.ai/install.ps1 | iex"
