@@ -44,6 +44,15 @@
     });
 
   const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  // 다 만든 자막의 안내: 다 번역됐으면 "", 아니면 몇 줄이 왜 원문으로 남았는지 (영어 영상도 있어서 '일본어' 라고 안 함)
+  const subsMsg = (s) => {
+    const lines = s.lines || [];
+    const left = lines.filter((l) => !(l.ko || "").trim()).length;
+    const why = s.warn ? ` — ${s.warn}` : "";
+    if (!left) return "";
+    if (left === lines.length) return `원문 자막 (번역 안 됨)${why}`;
+    return `${left}줄은 번역이 안 돼서 원문 그대로예요${why} · 앱 목록에서 [번역] 을 누르면 이어서 해요`;
+  };
   const fmtMin = (sec) => {
     sec = Math.max(0, Math.round(sec));
     const m = Math.floor(sec / 60), s = sec % 60;
@@ -192,8 +201,9 @@
         this.mainDur = this.v.duration;
         this.applyCues(r.lines, r.mode);
         this.state = "ready";
-        this.readyMsg = r.translated ? "" : "일본어 자막";
+        this.readyMsg = r.partial ? "번역 중 — 지금 재생해도 돼요" : subsMsg(r);
         this.render();
+        if (r.partial) this.followTranslation();      // 번역 중에 연 페이지도 번역되는 대로 바뀌게
       }
     }
 
@@ -547,8 +557,7 @@
           this.key = null;
           await this.loadSubs();
           if (this.state === "ready") {
-            const m = /번역 실패: (.*)\)$/.exec(r.message || "");
-            this.readyMsg = m ? `일본어 자막만 만들었어요 — ${m[1]}` : "✔ 자막 준비 완료 — 재생하세요";
+            if (!this.readyMsg) this.readyMsg = "✔ 자막 준비 완료 — 재생하세요";
             this.render();
           }
           return;
@@ -576,24 +585,38 @@
       }
     }
 
-    // 번역이 끝날 때까지 2초마다 새로 번역된 줄을 자막에 반영 (재생 중이어도 됨)
+    // 번역이 끝날 때까지 2초마다 새로 번역된 줄을 자막에 반영 (재생 중이어도 됨).
+    // 자막 파일의 partial 이 풀릴 때까지 따라간다 — 예전엔 상태 확인이 한 번만 실패해도 멈춰서
+    // 앞부분만 한국어이고 뒤는 끝까지 원문으로 남았다
     async followTranslation() {
-      const sid = this.sid;
-      while (this.state === "ready" && this.sid === sid) {
-        const r = await api("GET", "/status?id=" + sid);
-        const s = await api("GET", "/subs?key=" + encodeURIComponent(this.key));
-        if (s && s.status === "ready") this.updateCues(s.lines, s.mode);
-        if (r.status === "translate") {
-          this.readyMsg = `번역 중 ${Math.round((r.progress || 0) * 100)}% — 지금 재생해도 돼요`;
-        } else {
-          const m = /번역 실패: (.*)\)$/.exec(r.message || "");
-          this.readyMsg = m ? `일본어 자막만 만들었어요 — ${m[1]}`
-            : r.status === "ready" ? "✔ 자막 준비 완료" : (r.message || "");
+      if (this.following) return;
+      this.following = true;
+      const key = this.key;
+      let fails = 0, lastDone = -1, still = Date.now();
+      try {
+        while (this.state === "ready" && this.key === key) {
+          await new Promise((res) => setTimeout(res, 2000));
+          const s = await api("GET", "/subs?key=" + encodeURIComponent(key));
+          if (!s || s.status !== "ready" || !s.lines) {      // 앱이 잠깐 응답 안 함 → 조금 더 기다림
+            if (++fails >= 60) { this.readyMsg = "자막 메이커 앱과 연결이 끊겼어요 — 페이지를 새로 고침해 주세요"; break; }
+            continue;
+          }
+          fails = 0;
+          if (this.key !== key || this.state !== "ready") break;
+          this.updateCues(s.lines, s.mode);
+          if (!s.partial) { this.readyMsg = subsMsg(s) || "✔ 자막 준비 완료"; break; }
+          const done = s.lines.filter((l) => (l.ko || "").trim()).length;
+          if (done !== lastDone) { lastDone = done; still = Date.now(); }
+          if (Date.now() - still > 5 * 60 * 1000) {          // 5분 넘게 그대로 = 앱이 꺼졌거나 번역이 멈춤
+            this.readyMsg = "번역이 멈춘 것 같아요 — 앱 목록에서 [번역] 을 누르면 남은 줄을 이어서 해요";
+            break;
+          }
+          this.readyMsg = `번역 중 ${Math.round(done * 100 / Math.max(1, s.lines.length))}% — 지금 재생해도 돼요`;
           this.render();
-          return;
         }
+      } finally {
+        this.following = false;
         this.render();
-        await new Promise((res) => setTimeout(res, 2000));
       }
     }
 

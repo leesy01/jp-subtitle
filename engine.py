@@ -64,6 +64,7 @@ class Job:
     srt_path: str = ""
     lines: list = field(default_factory=list)
     translated: bool = False
+    warn: str = ""          # 번역이 중간에 멈췄으면 까닭 (번역된 앞부분은 남기고, 나머지는 목록의 [번역] 으로 이어서)
     created: float = field(default_factory=time.time)
 
 
@@ -591,7 +592,11 @@ def tidy_lines(lines):
 
 # ---------------------------------------------------------------- 번역
 class TranslateError(Exception):
-    pass
+    """retry=True: 잠깐 뒤 다시 하면 될 수도 있는 오류 (시간 초과·연결·서버 오류).
+    한도·키·로그인 같은 오류는 다시 해도 같으니 바로 멈춘다."""
+    def __init__(self, msg, retry=False):
+        super().__init__(msg)
+        self.retry = retry
 
 
 class DeepLTranslator:
@@ -918,13 +923,13 @@ class ClaudeTranslator:
         if isinstance(e, a.PermissionDeniedError):
             return TranslateError("이 API 키로는 Claude 를 쓸 수 없어요 (권한 없음).")
         if isinstance(e, a.RateLimitError):
-            return TranslateError("Claude 요청이 너무 많아요. 잠시 뒤 [번역] 을 다시 눌러 주세요.")
+            return TranslateError("Claude 요청이 너무 많아요. 잠시 뒤 [번역] 을 다시 눌러 주세요.", retry=True)
         if isinstance(e, a.APIStatusError):
             if "credit balance" in str(e).lower():
                 return TranslateError("Claude API 크레딧이 부족해요. Console → Billing 에서 충전해 주세요.")
-            return TranslateError(f"Claude 오류 ({e.status_code})")
+            return TranslateError(f"Claude 오류 ({e.status_code})", retry=e.status_code >= 500)
         if isinstance(e, a.APIConnectionError):
-            return TranslateError("인터넷 연결을 확인해 주세요 (Claude 에 연결 안 됨).")
+            return TranslateError("인터넷 연결을 확인해 주세요 (Claude 에 연결 안 됨).", retry=True)
         if isinstance(e, TypeError) and "api_key" in str(e).lower():
             return TranslateError("Claude API 키가 없어요. 설정에서 키를 넣어 주세요.")
         return TranslateError(f"Claude 번역 오류: {e}")
@@ -964,10 +969,21 @@ class ClaudeTranslator:
         self.last_fail = ""
         return data if isinstance(data, dict) else None
 
+    RETRY_WAITS = (5, 20)      # 일시적 오류면 이만큼 쉬고 다시 (초). 예전엔 한 번 오류에 남은 번역이 전부 멈췄다
+
+    def _call_retry(self, prompt, schema, system=None):
+        for wait in (*self.RETRY_WAITS, None):
+            try:
+                return self._call(prompt, schema, system)
+            except TranslateError as e:
+                if wait is None or not getattr(e, "retry", False):
+                    raise
+                time.sleep(wait)
+
     def _ask(self, prompt, ids, src=None):
         """src: 번호 → 일본어 줄. 주면 답의 head(원문 앞 글자)가 그 번호 줄과 맞는지 보고, 안 맞는 줄은 버린다
         (한 줄을 둘로 나눠 옮기면서 뒤 번호가 한 칸씩 밀리는 일 방지 → 버린 줄은 다시 묻는다)."""
-        data = self._call(prompt, LINES_SCHEMA)
+        data = self._call_retry(prompt, LINES_SCHEMA)
         self.last_shift = 0
         if data is None:
             return {}
@@ -1252,7 +1268,7 @@ class ClaudeSubTranslator(ClaudeTranslator):
             r = subprocess.run(cmd, input=prompt.encode("utf-8"), capture_output=True, timeout=300,
                                cwd=self.cwd, creationflags=CREATE_NO_WINDOW)
         except subprocess.TimeoutExpired:
-            raise TranslateError("Claude 가 너무 오래 답하지 않아요. 잠시 뒤 다시 해 주세요.") from None
+            raise TranslateError("Claude 가 너무 오래 답하지 않아요. 잠시 뒤 다시 해 주세요.", retry=True) from None
         except OSError as e:
             raise TranslateError(f"Claude Code 를 실행하지 못했어요 ({e})") from None
         out = r.stdout.decode("utf-8", "replace").strip()
@@ -1262,7 +1278,7 @@ class ClaudeSubTranslator(ClaudeTranslator):
             err = (r.stderr.decode("utf-8", "replace") + out).lower()
             if "login" in err or "auth" in err:
                 raise TranslateError("Claude Code 로그인이 필요해요. Claude Code 를 한 번 열어 로그인해 주세요.") from None
-            raise TranslateError("Claude Code 응답을 읽지 못했어요.") from None
+            raise TranslateError("Claude Code 응답을 읽지 못했어요.", retry=True) from None
         if d.get("is_error"):
             msg = str(d.get("result") or "").lower()
             status = d.get("api_error_status")
@@ -1270,7 +1286,7 @@ class ClaudeSubTranslator(ClaudeTranslator):
                 raise TranslateError("Claude 구독 사용량 한도에 걸렸어요. 한도가 풀린 뒤 목록의 [번역] 을 눌러 주세요.")
             if status in (401, 403) or "login" in msg or "auth" in msg:
                 raise TranslateError("Claude Code 로그인이 필요해요. Claude Code 를 한 번 열어 로그인해 주세요.")
-            raise TranslateError(f"Claude 오류: {d.get('result') or d.get('subtype')}")
+            raise TranslateError(f"Claude 오류: {d.get('result') or d.get('subtype')}", retry=True)
         u = d.get("usage") or {}
         self.tokens_in += (u.get("input_tokens") or 0) + (u.get("cache_creation_input_tokens") or 0)
         self.tokens_out += u.get("output_tokens") or 0
@@ -1312,6 +1328,20 @@ def write_srt(path, lines, mode="ko"):
 
 
 # ---------------------------------------------------------------- 전체 흐름
+def translate_keep(job, translator, prog=None, cancel=None):
+    """번역. 중간에 멈춰도(사용량 한도·연결 오류 등) 받아쓴 자막과 번역된 앞부분은 버리지 않는다
+    (예전엔 작업 전체가 오류로 끝나 자막 파일도 안 생겼다)."""
+    try:
+        translator.translate(job.lines, prog, cancel)
+        job.translated = True
+        n = getattr(translator, "failed", 0)
+        if n:
+            job.warn = f"{n}줄은 번역이 안 돼서 원문 그대로 남았어요"
+    except TranslateError as e:
+        job.translated = False
+        job.warn = str(e)
+
+
 def run_job(job, translator=None, srt_mode="ko", progress=None, cancel=None, tmp_root=None):
     """링크 하나를 끝까지 처리. 소리를 먼저 받아 받아쓰기를 시작하고, 영상은 옆에서 같이 받는다."""
     import tempfile
@@ -1359,8 +1389,7 @@ def run_job(job, translator=None, srt_mode="ko", progress=None, cancel=None, tmp
     if translator is not None:
         prog("translate", 0, f"{translator.name} 로 번역 중…")
         translator.title = job.title
-        translator.translate(job.lines, prog, cancel)
-        job.translated = True
+        translate_keep(job, translator, prog, cancel)
 
     prog("video", 0, "영상 마저 받는 중…")
     while vt.is_alive():
@@ -1371,7 +1400,7 @@ def run_job(job, translator=None, srt_mode="ko", progress=None, cancel=None, tmp
         raise vid_result["error"]
     job.video_path = vid_result["path"]
     job.srt_path = os.path.splitext(job.video_path)[0] + ".srt"
-    write_srt(job.srt_path, job.lines, srt_mode if job.translated else "ja")
+    write_srt(job.srt_path, job.lines, srt_mode if any(l.ko for l in job.lines) else "ja")   # 번역된 줄만 한국어
     prog("done", 1, "완료")
     return job
 
@@ -1443,9 +1472,8 @@ def run_file_job(job, translator=None, srt_mode="ko", progress=None, cancel=None
     if translator is not None:
         prog("translate", 0, f"{translator.name} 로 번역 중…")
         translator.title = job.title
-        translator.translate(job.lines, prog, cancel)
-        job.translated = True
+        translate_keep(job, translator, prog, cancel)
 
-    write_srt(job.srt_path, job.lines, srt_mode if job.translated else "ja")
+    write_srt(job.srt_path, job.lines, srt_mode if any(l.ko for l in job.lines) else "ja")   # 번역된 줄만 한국어
     prog("done", 1, "완료")
     return job

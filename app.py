@@ -734,9 +734,15 @@ class App:
 
         def prog(stage, p, msg):
             self.q.put(("progress", (stage, p, msg, item["title"])))
-        tr.translate(lines, prog, cancel)
-        engine.write_srt(item["srt_path"], lines, self.cfg["srt_mode"])
-        save_lines(item["id"], lines)
+        some = any((l.ko or "").strip() for l in lines)       # 지난번에 중간까지 번역됐으면 남은 줄만
+        try:
+            tr.translate(lines, prog, cancel, only_missing=some)
+        finally:                                              # 또 멈춰도 이번에 번역한 만큼은 남긴다
+            engine.write_srt(item["srt_path"], lines, self.cfg["srt_mode"] if any(l.ko for l in lines) else "ja")
+            save_lines(item["id"], lines)
+            item["missing"] = sum(1 for l in lines if not (l.ko or "").strip())
+            item["nlines"] = len(lines)
+            save_json(HISTORY_PATH, self.history)
         self.q.put(("translated", item))
 
     def do_cancel(self):
@@ -835,6 +841,8 @@ class App:
             "id": vid, "title": job.title, "url": job.url, "duration": job.duration,
             "video_path": job.video_path, "srt_path": job.srt_path,
             "translated": job.translated, "created": time.time(), "local": not job.url,
+            "missing": sum(1 for l in job.lines if not (l.ko or "").strip()), "nlines": len(job.lines),
+            "warn": job.warn,
         })
         save_json(HISTORY_PATH, self.history[:200])
         self.refresh_list()
@@ -842,9 +850,17 @@ class App:
         el = int(time.time() - self.started_at)
         self.bar.set(1)
         self.set_steps("done")
-        what = "한국어 자막" if job.translated else "일본어 자막"
+        what = "한국어 자막" if job.translated else "원문 자막"
         left = f"\n다음 영상 {len(self.pending)}개 이어서 만들게요" if self.pending else ""
-        self.set_progress_text(f"✔ {what} 완성 ({len(job.lines)}줄, {el}초 걸림){left}", C["ok"])
+        if job.warn and any(l.ko for l in job.lines) and not job.translated:
+            n = sum(1 for l in job.lines if not (l.ko or "").strip())
+            self.set_progress_text(f"⚠ 자막은 만들었지만 번역이 중간에 멈췄어요 — 뒤쪽 {n}줄은 원문 그대로예요.\n"
+                                   f"까닭: {job.warn}\n목록에서 [번역] 을 누르면 남은 줄만 이어서 번역해요.{left}", C["warn"])
+        elif job.warn:
+            self.set_progress_text(f"⚠ {what} 완성 ({len(job.lines)}줄) — {job.warn}\n"
+                                   f"목록에서 [번역] 을 누르면 남은 줄만 다시 해요.{left}", C["warn"])
+        else:
+            self.set_progress_text(f"✔ {what} 완성 ({len(job.lines)}줄, {el}초 걸림){left}", C["ok"])
         if job.url:
             self.url.delete(0, "end")
         if self.cfg["auto_open"] and not self.pending:      # 여러 개면 다 끝난 뒤에 직접 고르게
@@ -855,7 +871,7 @@ class App:
         self.bar.set(1)
         self.set_steps("done")
         el = int(time.time() - self.started_at)
-        what = "한국어 자막" if d["translated"] else "일본어 자막"
+        what = "한국어 자막" if d["translated"] else "원문 자막"
         extra = f"\n(번역 실패: {d['warn']})" if d.get("warn") else ""
         self.set_progress_text(f"✔ {what} 완성 ({d['lines']}줄, {el // 60}분 {el % 60}초 걸림)\n"
                                f"크롬에서 그 페이지를 열고 재생하면 자막이 나와요{extra}", C["ok"])
@@ -900,7 +916,7 @@ class App:
         if self.busy:
             return
         self.bar.set(1)
-        what = "한국어 자막" if d.get("translated") else "일본어 자막"
+        what = "한국어 자막" if d.get("translated") else "원문 자막"
         self.set_progress_text(f"✔ 크롬 영상 {what} 완성 ({d.get('lines')}줄) — 크롬에서 재생하세요", C["ok"])
 
     def on_web_error(self, d):
@@ -944,14 +960,16 @@ class App:
             left.pack(side="left", fill="x", expand=True)
             ctk.CTkLabel(left, text=elide(h["title"], 30), font=f(12, True), text_color=C["fg"],
                          anchor="w").pack(fill="x")
-            lang = "한국어" if h.get("translated") else "일본어만"
+            lang = "한국어" if h.get("translated") else "원문만"
+            if not h.get("translated") and h.get("missing") and h.get("missing") < h.get("nlines", 10 ** 9):
+                lang = f"번역 중간에 멈춤 ({h['missing']}줄 남음)"
             when = time.strftime("%m/%d %H:%M", time.localtime(h.get("created", 0)))
             bkw = dict(height=30, font=f(11), fg_color=C["btn"], hover_color=C["btn_h"])
             if h.get("web"):        # 크롬으로 만든 자막: 영상은 사이트에 있음 → 주소로 열기
                 lang = "번역 중" if h.get("partial") else lang
                 part_miss = h.get("translated") and not h.get("partial") and h.get("missing")
                 if part_miss:
-                    lang = f"한국어 ({h['missing']}줄은 일본어)"
+                    lang = f"한국어 ({h['missing']}줄은 원문)"
                 site = re.sub(r"^https?://(www\.)?", "", h["url"]).split("/")[0] or "크롬"
                 ctk.CTkLabel(left, text=f"{fmt_dur(h.get('duration'))} · 크롬 ({elide(site, 22)}) · {when} · {lang}",
                              font=f(11), text_color=C["sub"] if h.get("translated") and not part_miss else C["warn"],
@@ -1065,13 +1083,18 @@ class App:
 
         def prog(stage, p, msg):
             self.q.put(("progress", (stage, p, msg, item["title"])))
-        tr.translate(lines, prog, cancel, only_missing=True)
-        d["lines"] = [{"s": l.start, "e": l.end, "ja": l.ja, "ko": l.ko} for l in lines]
-        d["translated"] = True
-        tmp = item["path"] + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(d, fh, ensure_ascii=False)
-        os.replace(tmp, item["path"])
+        ok = False
+        try:
+            tr.translate(lines, prog, cancel, only_missing=True)
+            ok = True
+        finally:                                              # 또 멈춰도 이번에 번역한 만큼은 남긴다
+            d["lines"] = [{"s": l.start, "e": l.end, "ja": l.ja, "ko": l.ko} for l in lines]
+            if ok:
+                d["translated"], d["warn"] = True, ""
+            tmp = item["path"] + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(d, fh, ensure_ascii=False)
+            os.replace(tmp, item["path"])
         self.q.put(("web_translated", {"left": getattr(tr, "failed", 0), "reasons": getattr(tr, "fail_reasons", {})}))
 
     def on_web_translated(self, d):
@@ -1081,7 +1104,7 @@ class App:
         if not d["left"]:
             self.set_progress_text("✔ 빠진 줄을 모두 한국어로 채웠어요. 페이지를 새로 고침하면 반영돼요.", C["ok"])
         elif d["reasons"].get("refusal"):
-            self.set_progress_text(f"{d['left']}줄은 Claude 가 번역을 거절해서 일본어로 남았어요.", C["warn"])
+            self.set_progress_text(f"{d['left']}줄은 Claude 가 번역을 거절해서 원문 그대로 남았어요.", C["warn"])
         else:
             self.set_progress_text(f"{d['left']}줄은 아직 번역이 안 됐어요. 잠시 뒤 [번역] 을 다시 눌러 주세요.", C["warn"])
 

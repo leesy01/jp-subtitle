@@ -59,8 +59,8 @@ def missing_warn(tr):
         return ""
     why = getattr(tr, "fail_reasons", {})
     if why.get("refusal"):
-        return f"{n}줄은 Claude 가 번역을 거절해서 일본어로 남았어요"
-    return f"{n}줄은 번역이 안 돼서 일본어로 남았어요. 목록에서 [번역] 을 누르면 그 줄만 다시 해요"
+        return f"{n}줄은 Claude 가 번역을 거절해서 원문 그대로 남았어요"
+    return f"{n}줄은 번역이 안 돼서 원문 그대로 남았어요. 목록에서 [번역] 을 누르면 그 줄만 다시 해요"
 
 
 def key_file(store_dir, key):
@@ -190,9 +190,10 @@ class WebSubServer:
         except Exception:
             return None
 
-    def save_subs(self, sess, lines, translated, partial=False):
+    def save_subs(self, sess, lines, translated, partial=False, warn=""):
+        """warn: 번역이 중간에 멈췄거나 빠진 줄이 있을 때 까닭 (확장 프로그램·앱 목록이 그대로 보여 줌)."""
         data = {"key": sess.key, "title": sess.title, "url": sess.url, "duration": sess.duration,
-                "translated": translated, "partial": partial, "created": time.time(),
+                "translated": translated, "partial": partial, "warn": warn, "created": time.time(),
                 "lines": [{"s": l.start, "e": l.end, "ja": l.ja, "ko": l.ko} for l in lines]}
         p = key_file(self.store_dir, sess.key)
         tmp = p.with_suffix(".tmp")
@@ -362,7 +363,7 @@ class WebSubServer:
                     warn = missing_warn(tr)
                 except engine.TranslateError as e:      # 번역이 안 돼도 받아쓴 자막(과 번역된 앞부분)은 남긴다
                     warn = str(e)
-            self.save_subs(sess, lines, translated)
+            self.save_subs(sess, lines, translated, warn=warn)
             sess.status, sess.progress = "ready", 1.0
             sess.message = f"{len(lines)}줄" + (f" (번역 실패: {warn})" if warn else "")
             self.notify("web_done", {"title": sess.title, "lines": len(lines), "translated": translated})
@@ -479,7 +480,7 @@ class WebSubServer:
                     warn = missing_warn(tr)
                 except engine.TranslateError as e:
                     warn = str(e)
-            self.save_subs(job, lines, job.translated)
+            self.save_subs(job, lines, job.translated, warn=warn)
             job.nlines = len(lines)
             job.message = warn
             job.status, job.progress = "ready", 1.0
@@ -545,7 +546,7 @@ class WebSubServer:
                 return {"status": "none"}
             mode = self.get_srt_mode()
             return {"status": "ready", "translated": d.get("translated", False), "partial": d.get("partial", False),
-                    "mode": mode,
+                    "warn": d.get("warn", ""), "mode": mode,
                     "lines": d["lines"]}
         if path == "/start" and method == "POST":
             for s in list(self.sessions.values()):          # 같은 영상 예전 세션은 정리 (나눠 듣기 구간끼리는 빼고)
