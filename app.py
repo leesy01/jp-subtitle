@@ -1226,7 +1226,10 @@ class App:
                 import local_mt
 
                 def prog(_st, _p, m):
-                    w.after(0, lambda: key_status.configure(text=m, text_color=C["sub"]))
+                    try:                    # 창을 닫아도 받기는 계속 (다 받아 두면 다음 번역이 바로 시작)
+                        w.after(0, lambda: w.winfo_exists() and key_status.configure(text=m, text_color=C["sub"]))
+                    except Exception:       # noqa: BLE001
+                        pass
                 try:
                     msg = (f"✔ 돼요. {local_mt.LocalTranslator().check(prog)}", C["ok"])
                 except Exception as e:      # noqa: BLE001
@@ -1236,7 +1239,10 @@ class App:
                     if w.winfo_exists():
                         key_status.configure(text=msg[0], text_color=msg[1])
                         check_btn.configure(state="normal")
-                w.after(0, done)
+                try:
+                    w.after(0, done)
+                except Exception:       # noqa: BLE001 — 창을 이미 닫음
+                    pass
             threading.Thread(target=run, daemon=True).start()
 
         import local_mt

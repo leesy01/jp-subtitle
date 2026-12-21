@@ -3,8 +3,8 @@
 - 처음 쓸 때 번역 프로그램(llama.cpp, 약 0.8GB)과 모델(약 5.1GB)을 %LOCALAPPDATA%\\JPSubtitle\\local-mt 에 받는다.
 - 번역할 때만 번역 서버를 띄우고, 다 쓰고 90초 동안 안 쓰면 끈다 (그래픽카드 메모리를 받아쓰기·게임에 돌려줌).
   앱이 꺼지면 Windows 작업 개체로 같이 꺼진다.
-- 한 줄씩 번역한다 (2026-12-21 비교: 앞 줄을 맥락으로 줘도 나아지지 않음). 4줄을 동시에.
-2026-12-21 비교 (같은 493줄 블라인드 채점): Claude 4.43 · Hy-MT3 7B 4.28 · 1줄 0.16초 (2시간 영상 3~4분).
+- 한 줄씩 번역한다 (2026-12-21 비교: 앞 줄을 맥락으로 줘도 나아지지 않음). 16줄을 동시에.
+2026-12-21 비교 (같은 493줄 블라인드 채점): Claude 4.43 · Hy-MT3 7B 4.28 · 1줄 0.08~0.1초 (2시간 영상 2~3분).
 """
 import json
 import os
@@ -206,6 +206,13 @@ class _Server:
         if self.log:
             self.log.close()
             self.log = None
+        if self.job:
+            try:
+                import ctypes
+                ctypes.windll.kernel32.CloseHandle(self.job)
+            except Exception:       # noqa: BLE001
+                pass
+            self.job = None
 
     def ask(self, content, max_tokens=160, **sampling):
         body = {"messages": [{"role": "user", "content": content}], "max_tokens": max_tokens, **SAMPLING, **sampling}
@@ -238,14 +245,15 @@ class _Use:
                 if srv is not None and not srv.alive():
                     srv.stop()
                     srv = _pool["srv"] = None
+                if srv is not None:
+                    _pool["users"] += 1     # 같은 잠금 안에서 '쓰는 중' 표시 (그새 받아쓰기가 끄지 못하게)
             if srv is None:
                 if self.progress:
                     self.progress("translate", 0.0, "내 컴퓨터 번역 준비 중… (모델 불러오는 중)")
                 srv = _Server().start()
                 with _POOL_LOCK:
                     _pool["srv"] = srv
-            with _POOL_LOCK:
-                _pool["users"] += 1
+                    _pool["users"] += 1
         self.srv = srv
         return srv
 
@@ -263,6 +271,8 @@ def shutdown():
     with _POOL_LOCK:
         if _pool["users"] > 0:
             return
+        if _pool["timer"]:
+            _pool["timer"].cancel()
         srv, _pool["srv"], _pool["timer"] = _pool["srv"], None, None
     if srv is not None:
         srv.stop()
