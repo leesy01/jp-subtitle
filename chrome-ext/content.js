@@ -6,7 +6,7 @@
   window.__jpsubLoaded = true;
 
   const RATE = 2;                 // 미리 듣기 배속 (원래 속도로 되돌려 받아쓰면 1배속과 95% 일치)
-  const AUTO_RATE = 1;            // 주소만 넣기(나눠 듣기)는 원래 속도로 — 받아쓰기가 더 정확 (대신 탭을 6개까지)
+  const AUTO_RATE = 1;            // 주소만 넣기(나눠 듣기)는 원래 속도로 — 받아쓰기가 더 정확 (대신 탭을 10개까지)
   const MIN_W = 240, MIN_H = 135; // 이보다 작은 영상(광고·미리보기)엔 안 붙임
   const MIN_DUR = 20;
   const OVERLAP = 6;              // 나눠 들을 때 다음 구간과 겹쳐 듣는 시간 (서버 OVERLAP 과 같게)
