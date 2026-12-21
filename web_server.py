@@ -335,10 +335,24 @@ class WebSubServer:
                 out.append(l)
         return out
 
+    def log_timing(self, job, t_heard, t_asr0, t_asr1, t_done):
+        """어디서 시간이 걸렸는지 timing.txt 에 한 줄 (친구 PC 처럼 느릴 때 원인 찾기용, 제목은 안 적음)."""
+        try:
+            m = lambda a, b: f"{(b - a) / 60:.1f}분"     # noqa: E731
+            with open(self.store_dir.parent / "timing.txt", "a", encoding="utf-8") as f:
+                f.write(f"{time.strftime('%Y-%m-%d %H:%M')}  영상 {job.duration / 60:.0f}분 {len(job.segs)}토막  "
+                        f"듣기 {m(job.created, t_heard)}  기다림 {m(t_heard, t_asr0)}  받아쓰기 {m(t_asr0, t_asr1)}"
+                        f"({engine.DEVICE or '?'})  번역 {m(t_asr1, t_done)}  {engine.DEVICE_WHY}\n")
+        except Exception:       # noqa: BLE001
+            pass
+
     def process_auto(self, job):
+        t_heard = time.time()
+        t_asr0 = t_asr1 = t_heard
         try:
             part_lines = {}
             with engine.ASR_LOCK:
+                t_asr0 = time.time()
                 if job.cancel.is_set():
                     raise engine.Cancelled()
                 job.status, job.progress, job.message = "asr", 0.0, "받아쓰기 준비 중…"
@@ -352,6 +366,7 @@ class WebSubServer:
                         part_lines[k] = self.listen_to_lines(sess, prog)
                 finally:
                     engine.unload_model()
+            t_asr1 = time.time()
             lines = engine.tidy_lines(self.merge_parts(job, part_lines))
             if not lines:
                 raise RuntimeError("말소리를 찾지 못했어요.")
@@ -374,6 +389,7 @@ class WebSubServer:
             job.nlines = len(lines)
             job.message = warn
             job.status, job.progress = "ready", 1.0
+            self.log_timing(job, t_heard, t_asr0, t_asr1, time.time())
         except engine.Cancelled:
             job.status, job.message = "cancelled", "취소했어요."
         except Exception as e:      # noqa: BLE001
