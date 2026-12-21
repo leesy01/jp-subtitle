@@ -128,6 +128,11 @@ class Session:
         self.touched = time.time()
         self.job = None                 # 나눠 듣기면 AutoJob 과 구간 번호
         self.part = -1
+        # 듣는 동안 미리 받아쓴 앞부분 (나눠 듣기만): 들은 소리 샘플 몇 개까지, 그 줄들(들은 소리 기준 초), 언어
+        self.early_done = 0
+        self.early_lines = []
+        self.early_failed = False
+        self.lang = None
 
     def add(self, pcm_bytes, pairs):
         with self.lock:
@@ -140,6 +145,20 @@ class Session:
             self.touched = time.time()
             if self.duration and self.pairs:
                 self.progress = min(1.0, self.pairs[-1][1] / self.duration)
+
+    def job_rate(self):
+        """실제 배속 (사이트가 2배속을 막았을 수도 있으니 잰 값으로). 모르면 1."""
+        with self.lock:
+            pairs = np.array(self.pairs, dtype=np.float64)
+        if len(pairs) < 2:
+            return 1.0
+        dv = np.diff(pairs[:, 1])
+        ds = np.diff(pairs[:, 0]) / self.sample_rate
+        ok = (dv > 0) & (ds > 0)
+        ok[ok] &= (dv[ok] / ds[ok] > 0.4) & (dv[ok] / ds[ok] < 5)     # 멈춤·건너뛰기 구간은 빼고
+        # 전체 평균으로 (소리 조각이 작으면 조각마다 잰 값이 들쭉날쭉해서 중앙값이 3%쯤 틀어짐)
+        rate = float(dv[ok].sum() / ds[ok].sum()) if ok.any() else 1.0
+        return min(4.0, max(0.5, rate))
 
     def cleanup(self):
         try:
@@ -182,19 +201,88 @@ class WebSubServer:
         os.replace(tmp, p)
 
     # ---------- 처리
+    @staticmethod
+    def hint(sess):
+        """제목은 일본어일 때만 받아쓰기 힌트로 (한국어가 섞이면 받아쓰기가 한국어 쪽으로 끌려감)."""
+        title = sess.title.removesuffix(" - YouTube")
+        return title if re.search(r"[\u3040-\u30ff\u4e00-\u9fff]", title) and \
+            not re.search(r"[\uac00-\ud7a3]", title) else ""
+
+    @staticmethod
+    def read_pcm(sess, start, end=None):
+        """들은 소리 [start, end) 샘플 → 16kHz float32 (배속 되돌리기 없이: 나눠 듣기는 1배속)."""
+        with sess.lock:
+            with open(sess.pcm_path, "rb") as f:
+                f.seek(start * 2)
+                data = f.read() if end is None else f.read((end - start) * 2)
+        if len(data) < 2:
+            return np.zeros(0, np.float32)
+        cmd = [engine.FFMPEG, "-v", "error", "-f", "s16le", "-ar", str(sess.sample_rate), "-ac", "1", "-i", "-",
+               "-ac", "1", "-ar", str(engine.SAMPLE_RATE), "-f", "f32le", "-"]
+        raw = subprocess.run(cmd, input=data[:len(data) // 2 * 2], capture_output=True, check=True,
+                             creationflags=engine.CREATE_NO_WINDOW).stdout
+        return np.frombuffer(raw, np.float32)
+
+    EARLY_CHUNK = 240.0     # 듣는 동안 이만큼(초) 모일 때마다 앞부분을 미리 받아씀
+    EARLY_SEARCH = 60.0     # 자르는 곳: 조각 끝 이만큼 안에서 가장 조용한 곳
+
+    def _early_loop(self):
+        """나눠 듣기 토막들이 소리를 보내는 동안, 4분씩 모이면 그 앞부분을 미리 받아쓴다.
+        (예전엔 다 듣고 나서 한꺼번에: 148분 영상이 듣기 15분 뒤 받아쓰기 7분 더) → 다 들으면 남은 꼬리만."""
+        used = False
+        while True:
+            time.sleep(3)
+            todo = [s for s in list(self.sessions.values())
+                    if s.job is not None and s.status == "capturing" and not s.cancel.is_set()
+                    and not s.early_failed and abs(s.job_rate() - 1.0) < 0.15
+                    and (s.samples - s.early_done) / s.sample_rate >= self.EARLY_CHUNK + 5]
+            if not todo:
+                if used and self.is_idle() and engine.ASR_LOCK.acquire(blocking=False):
+                    try:
+                        engine.unload_model()        # 나눠 듣기가 취소돼 받아쓰기 없이 끝난 경우 그래픽카드 메모리 돌려줌
+                    finally:
+                        engine.ASR_LOCK.release()
+                    used = False
+                continue
+            sess = min(todo, key=lambda s: s.early_done / s.sample_rate)     # 가장 덜 받아쓴 토막부터
+            if not engine.ASR_LOCK.acquire(timeout=1):
+                continue
+            try:
+                if sess.status != "capturing":
+                    continue
+                used = True
+                self._early_piece(sess)
+            except Exception:       # noqa: BLE001 — 미리 받아쓰기가 실패해도 다 듣고 나서 하면 됨
+                sess.early_done, sess.early_lines = 0, []
+                sess.early_failed = True
+            finally:
+                engine.ASR_LOCK.release()
+
+    def _early_piece(self, sess):
+        sr = sess.sample_rate
+        a = sess.early_done
+        audio = self.read_pcm(sess, a, a + int((self.EARLY_CHUNK + 5) * sr))
+        n = len(audio) // 1600
+        if n < 10:
+            return
+        rms = np.sqrt(np.mean(audio[:n * 1600].reshape(n, 1600) ** 2, axis=1))
+        sm = np.convolve(rms, np.ones(5) / 5, mode="same")
+        i0, i1 = int((self.EARLY_CHUNK - self.EARLY_SEARCH) * 10), min(n, int(self.EARLY_CHUNK * 10))
+        cut = (i0 + int(np.argmin(sm[i0:i1]))) / 10 if i1 > i0 else self.EARLY_CHUNK
+        clip = audio[:int(cut * engine.SAMPLE_RATE)]
+        if sess.lang is None:
+            sess.lang = engine.detect_lang(engine.get_model(), clip)
+        lines = engine.transcribe(clip, hint=self.hint(sess), cancel=sess.cancel, lang=sess.lang)
+        off = a / sr
+        sess.early_lines += [engine.Line(l.start + off, l.end + off, l.ja) for l in lines]
+        sess.early_done = a + int(cut * sr)
+
     def listen_to_lines(self, sess, prog):
         """들은 소리 → 받아쓰기 → 영상 시간 기준 줄. ASR_LOCK 안에서 부른다."""
         pairs = np.array(sess.pairs, dtype=np.float64)
         if len(pairs) < 2:
             raise RuntimeError("들은 소리가 너무 짧아요.")
-        # 실제 배속 (사이트가 2배속을 막았을 수도 있으니 잰 값으로)
-        dv = np.diff(pairs[:, 1])
-        ds = np.diff(pairs[:, 0]) / sess.sample_rate
-        ok = (dv > 0) & (ds > 0)
-        ok[ok] &= (dv[ok] / ds[ok] > 0.4) & (dv[ok] / ds[ok] < 5)     # 멈춤·건너뛰기 구간은 빼고
-        # 전체 평균으로 (소리 조각이 작으면 조각마다 잰 값이 들쭉날쭉해서 중앙값이 3%쯤 틀어짐)
-        rate = float(dv[ok].sum() / ds[ok].sum()) if ok.any() else 1.0
-        rate = min(4.0, max(0.5, rate))
+        rate = sess.job_rate()
         stretch = rate > 1.15
         # 원래 속도로 되돌려 16kHz 로 (2배속 그대로 일치율 90% → 되돌리면 95%)
         af = []
@@ -204,19 +292,25 @@ class WebSubServer:
                 af.append("atempo=0.5")
                 r /= 2.0
             af.append(f"atempo={1.0 / r:.5f}")
-        cmd = [engine.FFMPEG, "-v", "error", "-f", "s16le", "-ar", str(sess.sample_rate), "-ac", "1",
-               "-i", sess.pcm_path]
-        if af:
-            cmd += ["-af", ",".join(af)]
-        cmd += ["-ac", "1", "-ar", str(engine.SAMPLE_RATE), "-f", "f32le", "-"]
-        raw = subprocess.run(cmd, capture_output=True, check=True,
-                             creationflags=engine.CREATE_NO_WINDOW).stdout
-        audio = np.frombuffer(raw, np.float32)
         factor = rate if stretch else 1.0     # 늘린 소리 1초 = 들은 소리 1/rate 초
-        # 제목은 일본어일 때만 받아쓰기 힌트로 (한국어가 섞이면 받아쓰기가 한국어 쪽으로 끌려감)
-        title = sess.title.removesuffix(" - YouTube")
-        hint = title if re.search(r"[\u3040-\u30ff\u4e00-\u9fff]", title) and not re.search(r"[\uac00-\ud7a3]", title) else ""
-        lines = engine.transcribe(audio, hint=hint, progress=prog, cancel=sess.cancel)
+        hint = self.hint(sess)
+        if sess.early_done and not stretch:
+            # 듣는 동안 앞부분은 이미 받아씀 → 남은 뒷부분만
+            off = sess.early_done / sess.sample_rate
+            rest = self.read_pcm(sess, sess.early_done)
+            more = engine.transcribe(rest, hint=hint, progress=prog, cancel=sess.cancel, lang=sess.lang) \
+                if len(rest) >= engine.SAMPLE_RATE // 2 else []
+            lines = list(sess.early_lines) + [engine.Line(l.start + off, l.end + off, l.ja) for l in more]
+        else:
+            cmd = [engine.FFMPEG, "-v", "error", "-f", "s16le", "-ar", str(sess.sample_rate), "-ac", "1",
+                   "-i", sess.pcm_path]
+            if af:
+                cmd += ["-af", ",".join(af)]
+            cmd += ["-ac", "1", "-ar", str(engine.SAMPLE_RATE), "-f", "f32le", "-"]
+            raw = subprocess.run(cmd, capture_output=True, check=True,
+                                 creationflags=engine.CREATE_NO_WINDOW).stdout
+            audio = np.frombuffer(raw, np.float32)
+            lines = engine.transcribe(audio, hint=hint, progress=prog, cancel=sess.cancel)
 
         # 소리 시간 → 영상 시간
         def to_video(t):
@@ -585,6 +679,7 @@ class WebSubServer:
                 time.sleep(0.5)
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
         threading.Thread(target=self._janitor, daemon=True).start()
+        threading.Thread(target=self._early_loop, daemon=True).start()
         return True
 
     def is_idle(self):

@@ -268,10 +268,11 @@ def unload_model():
     gc.collect()
 
 
-def transcribe(audio, hint="", progress=None, cancel=None, media=None):
-    """media: 원래 영상·소리 파일 (예전 노래 목소리 뽑기용, 지금은 안 씀 — 부르는 쪽 호환용으로 남김)."""
+def transcribe(audio, hint="", progress=None, cancel=None, media=None, lang=None):
+    """media: 원래 영상·소리 파일 (예전 노래 목소리 뽑기용, 지금은 안 씀 — 부르는 쪽 호환용으로 남김).
+    lang: 이미 아는 언어 ("ja"/"en") — 조각씩 받아쓸 때 첫 조각에서 정한 걸 계속 쓴다."""
     model = get_model()
-    lang = detect_lang(model, audio)
+    lang = lang or detect_lang(model, audio)
     if lang != "ja" and hint and _ja(hint):
         hint = ""                                       # 일본어 제목은 영어 받아쓰기를 일본어 쪽으로 끌어당김
     opts = dict(language=lang, beam_size=5,
