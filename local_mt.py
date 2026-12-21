@@ -38,7 +38,11 @@ PROMPT = ("Translate the following text into Korean. Note that you should only o
           "without any additional explanation:{text}")
 TERMS_PROMPT = "Reference the following translations:{pairs}"
 SAMPLING = {"temperature": 0.7, "top_p": 0.6, "top_k": 20, "repeat_penalty": 1.05}   # 모델 안내 그대로
-PARALLEL = 4
+# 동시에 16줄. 전체 문맥(16×512=8192)은 예전(4×2048)과 같게 — 더 키우면 8GB 그래픽카드에 다 안 들어가
+# 모델 일부가 CPU 로 넘어가 오히려 느려짐 (2026-12-21 3060 Ti: 4줄 68~85초 → 16줄 40~48초 / 493줄, 12288 이면 97~122초)
+PARALLEL = 16
+CTX_PER_SLOT = 512
+EXTRA_ARGS = []
 _LOCK = threading.Lock()          # 받기·번역 서버 켜기는 한 번에 하나 (링크 작업과 크롬 작업이 겹쳐도 서버는 한 벌을 같이 씀)
 
 
@@ -169,7 +173,7 @@ class _Server:
         self.log = log = open(HOME / "server.log", "w", encoding="utf-8", errors="replace")
         self.proc = subprocess.Popen(
             [str(SERVER), "-m", str(MODEL), "--host", "127.0.0.1", "--port", str(self.port),
-             "-c", str(2048 * PARALLEL), "-np", str(PARALLEL), "--jinja", "--no-webui"],
+             "-c", str(CTX_PER_SLOT * PARALLEL), "-np", str(PARALLEL), "--jinja", "--no-webui", *EXTRA_ARGS],
             stdout=log, stderr=subprocess.STDOUT, cwd=str(LLAMA_DIR), creationflags=engine.CREATE_NO_WINDOW)
         self.job = _kill_with_us(self.proc)
         t0 = time.time()
@@ -203,8 +207,8 @@ class _Server:
             self.log.close()
             self.log = None
 
-    def ask(self, content, **sampling):
-        body = {"messages": [{"role": "user", "content": content}], "max_tokens": 256, **SAMPLING, **sampling}
+    def ask(self, content, max_tokens=160, **sampling):
+        body = {"messages": [{"role": "user", "content": content}], "max_tokens": max_tokens, **SAMPLING, **sampling}
         req = urllib.request.Request(f"http://127.0.0.1:{self.port}/v1/chat/completions",
                                      json.dumps(body).encode("utf-8"), {"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=120) as r:
@@ -268,6 +272,12 @@ def running():
     return _pool["srv"] is not None and _pool["srv"].alive()
 
 
+def _room(text):
+    """번역 길이 한도 (토큰). 자막 줄은 보통 50자 안팎이라 160 이면 넉넉하고, 아주 긴 줄도 잘리지 않게 늘림.
+    한 줄 문맥이 512 라서 지시문·용어집과 합쳐 넘치지 않게 400 까지."""
+    return min(400, max(160, 2 * len(text) + 40))
+
+
 def _clean(text):
     """첫 줄만 (가끔 설명을 덧붙이거나 줄을 바꿔 둘을 냄)."""
     for ln in text.splitlines():
@@ -296,7 +306,7 @@ class LocalTranslator:
         if mem is not None:     # 용어집 이름이 이 줄에 있으면 같이 알려 줌 (사용자가 정한 것 먼저)
             try:
                 terms, _fixes = mem.hints(text)
-                pairs = [f"{a} translates to {b}" for a, b, _user in terms if a in text][:10]
+                pairs = [f"{a} translates to {b}" for a, b, _user in terms if a in text][:8]
             except Exception:       # noqa: BLE001
                 pairs = []
             if pairs:
@@ -309,7 +319,8 @@ class LocalTranslator:
         with _Use(progress) as srv:
             out = ""
             for temp in (0.9, 1.0, 1.1, 1.2, 1.3, 1.4):     # 평소(top_p 0.6)보다 넓게 골라 다른 번역이 나오게
-                out = _clean(srv.ask(self._content(text, mem), temperature=temp, top_p=0.95, top_k=80))
+                out = _clean(srv.ask(self._content(text, mem), max_tokens=_room(text), temperature=temp,
+                                    top_p=0.95, top_k=80))
                 if out and out not in avoid:
                     return out
         return out
@@ -356,7 +367,7 @@ class LocalTranslator:
                 out = ""
                 for attempt in range(2):
                     try:
-                        out = _clean(srv.ask(self._content(text, mem)))
+                        out = _clean(srv.ask(self._content(text, mem), max_tokens=_room(text)))
                         break
                     except Exception:       # noqa: BLE001
                         if not srv.alive():
