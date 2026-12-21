@@ -435,8 +435,31 @@ class App:
         r.after(5000, self.check_update)        # GitHub 에 새 버전이 있으면 받아서 다시 켬
         if os.environ.pop("JPSUB_RESTART", "") == "min":      # 업데이트로 다시 켰는데 원래 내려 둔 창이었음
             r.after(300, r.iconify)
-        if os.environ.pop("JPSUB_UPDATED", ""):
+        if self.version_changed():
             self.show_updated()
+
+    def version_changed(self):
+        """프로그램 파일이 지난번 켰을 때와 다르면 True (자동 업데이트·ZIP 덮어쓰기 모두). 처음 켤 때는 False."""
+        import hashlib
+        here = Path(__file__).resolve().parent
+        h = hashlib.sha256()
+        for p in sorted(list(here.glob("*.py")) + list((here / "chrome-ext").glob("*"))):
+            try:
+                h.update(p.name.encode() + p.read_bytes())
+            except OSError:
+                pass
+        now = h.hexdigest()
+        mark = DATA_DIR / "version.txt"
+        try:
+            old = mark.read_text(encoding="utf-8").strip()
+        except OSError:
+            old = ""
+        try:
+            DATA_DIR.mkdir(parents=True, exist_ok=True)
+            mark.write_text(now, encoding="utf-8")
+        except OSError:
+            pass
+        return bool(old) and old != now
 
     def show_updated(self):
         """자동 업데이트로 다시 켜졌다는 안내 (창을 내려 뒀으면 다시 열었을 때 보이게 조금 길게)."""
@@ -1230,7 +1253,6 @@ class App:
             return
         import subprocess
         os.environ["JPSUB_RESTART"] = "min" if self.root.state() == "iconic" else "1"
-        os.environ["JPSUB_UPDATED"] = "1"
         self.web.stop()
         exe = sys.executable
         if os.path.basename(exe).lower() == "python.exe":
