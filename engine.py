@@ -279,13 +279,17 @@ def _listen(model, audio, opts, progress=None, cancel=None):
     VAD 로 자르면 배경음악·효과음 위의 외치는 대사와 노래를 말이 아니라고 통째로 버림
     (사람 자막과 비교: 애니 23.0→16.4%, 노래 16.7→11.4%, 말하는 영상 6.38→6.02%).
     대신 조용한 곳에서 지어내는 말('ご視聴ありがとうございました')이 생기므로,
-    VAD 가 말이 아니라고 본 곳의 줄은 소리가 크고 Whisper 가 확신할 때만 남긴다."""
+    VAD 가 말이 아니라고 본 곳의 줄은 소리가 크고 Whisper 가 확신할 때만 남긴다.
+    30초씩 기계적으로 자르면 문장 한가운데가 잘려 깨지거나 겹침 → 12~28초 사이 가장 조용한 곳에서 자른다
+    (사람 자막과 비교: 클립·콩트·라디오 17.66→16.35%, 노래 11.33→10.83%, 애니 같음, 말 6.02→6.24%)."""
     duration = len(audio) / SAMPLE_RATE
     mask = _speech_mask(audio)
     step = SAMPLE_RATE // 10
     n = len(audio) // step
     rms = np.sqrt(np.mean(audio[:n * step].reshape(n, step) ** 2, axis=1)) if n else np.zeros(1)
-    segs, _info = model.transcribe(audio, vad_filter=False, **opts)
+    cuts = _quiet_cuts(rms, duration)
+    clips = [t for a, b in zip(cuts, cuts[1:]) for t in (a, b)]
+    segs, _info = model.transcribe(audio, vad_filter=False, clip_timestamps=clips, **opts)
     lines = []
     for s in segs:
         if cancel and cancel.is_set():
@@ -294,6 +298,8 @@ def _listen(model, audio, opts, progress=None, cancel=None):
         # 지어낸 문장은 줄로 나뉘면 'ご' / '視聴ありがとうございました' 처럼 쪼개져 줄마다 보면 못 잡음 → 구간 전체로 봄
         made_up = any(p in s.text.replace(" ", "") for p in PHANTOMS)
         for l in _seg_lines(s, duration):
+            if _lone_phantom(l, duration):
+                continue
             i = int(l.start * 10)
             j = max(i + 1, int(l.end * 10))
             if mask[i:j].mean() >= 0.3:                      # 말소리 → 그대로
@@ -304,6 +310,27 @@ def _listen(model, audio, opts, progress=None, cancel=None):
         if progress and duration:
             progress("asr", min(1.0, s.end / duration), s.text.strip())
     return lines
+
+
+def _quiet_cuts(rms, duration, lo=12.0, hi=28.0):
+    """Whisper 에 넣을 조각 경계 (초). rms: 0.1초 단위 소리 크기. 0.5초로 고른 뒤 lo~hi 초 사이 가장 조용한 곳."""
+    sm = np.convolve(rms, np.ones(5) / 5, mode="same") if len(rms) >= 5 else rms
+    cuts, pos = [0.0], 0.0
+    while duration - pos > hi:
+        i0, i1 = int((pos + lo) * 10), min(len(sm), int((pos + hi) * 10))
+        if i1 <= i0:
+            break
+        pos = (i0 + int(np.argmin(sm[i0:i1]))) / 10
+        cuts.append(pos)
+    cuts.append(duration)
+    return cuts
+
+
+def _lone_phantom(line, duration):
+    """'ご視聴ありがとうございました' 같은 짧은 단골 가짜 줄이 영상 끝 30초보다 앞에 혼자 나오면 지어낸 것
+    (콩트·라디오에서 대사 사이에 끼어듦). 끝부분은 진짜 인사일 수 있어 _is_phantom 에 맡김."""
+    t = re.sub(r"[\s、。!！?？…]", "", line.ja)
+    return len(t) <= 16 and any(p in t for p in PHANTOMS) and line.start < duration - 30
 
 
 def _relisten(model, audio, lines, opts, cancel=None, only=None):
@@ -361,8 +388,21 @@ def _phrase_break(w):
     return w.word.startswith(" ") and _ja(w.word)
 
 
+_REPEAT = re.compile(r"(.{1,4}?)\1{9,}")
+
+
+def _squash(text):
+    """Whisper 가 가끔 같은 글자를 수백 번 되풀이함 ('きつつつつ…' 180자) → 10번 넘으면 6번까지만
+    (진짜 비명 'うわああああああああ' 정도는 그대로)."""
+    return _REPEAT.sub(lambda m: m.group(1) * 6, text)
+
+
 def _seg_lines(s, duration, strict=False):
     """Whisper 구간 하나 → 자막 줄들 (긴 덩어리는 문장·쉼에서 나눔). strict: 단골 가짜 문장은 무조건 버림."""
+    return [Line(l.start, l.end, _squash(l.ja)) for l in _seg_lines_raw(s, duration, strict)]
+
+
+def _seg_lines_raw(s, duration, strict=False):
     text = s.text.strip()
     words = fix_words([w for w in (s.words or []) if w.word.strip()])
     if not text or _is_phantom(text, words, s, duration, strict):
