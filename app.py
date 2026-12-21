@@ -773,13 +773,16 @@ class App:
         self.p_text.configure(text=text, text_color=color or C["sub"])
 
     def poll(self):
+        """작업 소식 받기. 일하는 중엔 0.1초마다, 쉬는 중엔 0.3초마다 (켜 둔 채 쉴 때 CPU 덜 쓰게)."""
+        got = False
         try:
             while True:
                 kind, data = self.q.get_nowait()
+                got = True
                 getattr(self, "on_" + kind)(data)
         except queue.Empty:
             pass
-        self.root.after(100, self.poll)
+        self.root.after(100 if self.busy or got else 300, self.poll)
 
     def on_mode(self, mode):
         self.auto_job = mode == "auto"

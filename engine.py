@@ -1112,8 +1112,8 @@ class ClaudeTranslator:
         except Exception:       # noqa: BLE001
             pass
 
-    PARALLEL = 3        # 동시에 옮기는 덩어리 수 (claude -p 3개)
-    SECTION_MIN = 120   # 덩어리 하나가 이보다 짧아지게는 안 나눔 (줄). 240줄 미만은 예전처럼 하나로
+    PARALLEL = 5        # 동시에 옮기는 덩어리 수 (claude -p 5개. 19분 399줄: 3개 60초 → 5개 46초)
+    SECTION_MIN = 80    # 덩어리 하나가 이보다 짧아지게는 안 나눔 (줄). 160줄 미만은 하나로
 
     def _translate_range(self, lines, a, b, progress=None, cancel=None, first=True):
         """lines[a:b] 를 BATCH 줄씩 차례로. first: 맨 앞 묶음을 작게 (첫 자막이 빨리 나오게)."""
