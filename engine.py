@@ -791,14 +791,78 @@ class ClaudeTranslator:
                     progress("translate", min(1.0, (a + 10) / len(todo)), lines[todo[min(a + 9, len(todo) - 1)]].ko)
             return
         n = len(lines)
-        starts = [0] + list(range(self.FIRST_BATCH, n, self.BATCH)) if n > self.FIRST_BATCH else [0]
+        k = 1 if n < 2 * self.SECTION_MIN else min(self.PARALLEL, n // self.SECTION_MIN)
+        if k <= 1:
+            self._translate_range(lines, 0, n, progress and (lambda end: progress(
+                "translate", min(1.0, end / n), lines[end - 1].ko)), cancel)
+            return
+        # 긴 영상은 k 덩어리로 나눠 동시에 (148분 1355줄: 차례로 5.2분). 덩어리마다 앞에서부터 차례로 옮기므로
+        # 말투·호칭은 덩어리 안에서 이어지고, 맨 앞 덩어리는 예전처럼 처음부터 채워져 번역 중에도 바로 볼 수 있다
+        import copy
+        bounds = [round(n * q / k) for q in range(k + 1)]
+        lock = threading.Lock()
+        stop = threading.Event()
+        done = [0] * k
+        errors = []
+        workers = []
+        for q in range(k):
+            w = copy.copy(self)
+            w.failed, w.fail_reasons, w.last_fail = 0, {}, ""
+            w.tokens_in = w.tokens_out = 0
+            workers.append(w)
+
+        class _Either:          # 사용자가 취소했거나 다른 덩어리가 오류로 멈췄으면 그만
+            @staticmethod
+            def is_set():
+                return stop.is_set() or bool(cancel and cancel.is_set())
+
+        def run(q):
+            a, b = bounds[q], bounds[q + 1]
+
+            def prog(end):
+                with lock:
+                    done[q] = end - a
+                    if progress:
+                        progress("translate", min(1.0, sum(done) / n), lines[end - 1].ko)
+            try:
+                workers[q]._translate_range(lines, a, b, prog, _Either, first=(q == 0))
+            except BaseException as e:      # noqa: BLE001
+                errors.append(e)
+                stop.set()
+
+        ts = [threading.Thread(target=run, args=(q,), daemon=True) for q in range(k)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        for w in workers:
+            self.failed += w.failed
+            self.tokens_in += w.tokens_in
+            self.tokens_out += w.tokens_out
+            for why, c in w.fail_reasons.items():
+                self.fail_reasons[why] = self.fail_reasons.get(why, 0) + c
+        if cancel and cancel.is_set():
+            raise Cancelled()
+        real = [e for e in errors if not isinstance(e, Cancelled)]
+        if real:
+            raise real[0]
+
+    PARALLEL = 3        # 동시에 옮기는 덩어리 수 (claude -p 3개)
+    SECTION_MIN = 120   # 덩어리 하나가 이보다 짧아지게는 안 나눔 (줄). 240줄 미만은 예전처럼 하나로
+
+    def _translate_range(self, lines, a, b, progress=None, cancel=None, first=True):
+        """lines[a:b] 를 BATCH 줄씩 차례로. first: 맨 앞 묶음을 작게 (첫 자막이 빨리 나오게)."""
+        if first and b - a > self.FIRST_BATCH:
+            starts = [a] + list(range(a + self.FIRST_BATCH, b, self.BATCH))
+        else:
+            starts = list(range(a, b, self.BATCH))
         for k, i in enumerate(starts):
             if cancel and cancel.is_set():
                 raise Cancelled()
-            end = starts[k + 1] if k + 1 < len(starts) else n
+            end = starts[k + 1] if k + 1 < len(starts) else b
             self._translate_batch(lines, list(range(i, end)))
             if progress:
-                progress("translate", min(1.0, end / n), lines[end - 1].ko)
+                progress(end)
 
     def _translate_batch(self, lines, batch, depth=0):
         """연속된 줄 묶음 하나. 통째로 실패하면 반으로 나눠 다시 (일시적 오류·형식 오류 대비).
@@ -810,7 +874,8 @@ class ClaudeTranslator:
         before = range(max(0, i - self.CONTEXT_BEFORE), i)
         if before:
             parts.append("앞 장면 (참고용, 번역하지 마세요):\n" + "\n".join(
-                f"{lines[j].ja}  →  {lines[j].ko}" for j in before))
+                f"{lines[j].ja}  →  {lines[j].ko}" if (lines[j].ko or "").strip() else lines[j].ja
+                for j in before))      # 다른 덩어리가 아직 안 옮긴 줄은 일본어만
         parts.append("번역할 줄:\n" + "\n".join(f"{j + 1}. {lines[j].ja}" for j in batch))
         after = range(end, min(n, end + self.CONTEXT_AFTER))
         if after:
