@@ -341,6 +341,7 @@ class App:
         ctk.CTkLabel(head, text="  일본어 영상 → 한국어 자막", font=f(12), text_color=C["sub"]).pack(side="left", pady=(6, 0))
         ctk.CTkButton(head, text="⚙ 설정", width=70, height=30, font=f(12), fg_color=C["btn"],
                       hover_color=C["btn_h"], command=self.open_settings).pack(side="right")
+        self.head = head
 
         # 링크 입력
         card = ctk.CTkFrame(r, fg_color=C["card"], corner_radius=12)
@@ -434,6 +435,15 @@ class App:
         r.after(5000, self.check_update)        # GitHub 에 새 버전이 있으면 받아서 다시 켬
         if os.environ.pop("JPSUB_RESTART", "") == "min":      # 업데이트로 다시 켰는데 원래 내려 둔 창이었음
             r.after(300, r.iconify)
+        if os.environ.pop("JPSUB_UPDATED", ""):
+            self.show_updated()
+
+    def show_updated(self):
+        """자동 업데이트로 다시 켜졌다는 안내 (창을 내려 뒀으면 다시 열었을 때 보이게 조금 길게)."""
+        bar = ctk.CTkLabel(self.root, text="✔ 새 버전으로 업데이트했어요", font=self.f(12, True),
+                           text_color="#0f2a17", fg_color="#7bd88f", corner_radius=8, height=30)
+        bar.pack(fill="x", padx=20, pady=(0, 6), after=self.head)
+        self.root.after(15000, bar.destroy)
 
     # ---------- 입력
     def paste(self):
@@ -1220,6 +1230,7 @@ class App:
             return
         import subprocess
         os.environ["JPSUB_RESTART"] = "min" if self.root.state() == "iconic" else "1"
+        os.environ["JPSUB_UPDATED"] = "1"
         self.web.stop()
         exe = sys.executable
         if os.path.basename(exe).lower() == "python.exe":
