@@ -843,6 +843,35 @@ def head_ok(head, ja):
     return h[:2] in j[:8] or j[:2] in h[:8]
 
 
+def _grams(t):
+    t = _HEAD_DROP.sub("", t)
+    return {t[i:i + 2] for i in range(len(t) - 1)}
+
+
+def repeated_lines(lines, batch, before, limit=15):
+    """이번 묶음 줄과 같거나 비슷한, 앞에서 이미 번역된 줄 (앞 장면에 이미 보이는 줄은 빼고).
+    노래 후렴·말버릇이 반복될 때 번역이 매번 달라지지 않게."""
+    skip = set(before) | set(batch)
+    done = [(k, _grams(lines[k].ja)) for k in range(batch[0]) if k not in skip and (lines[k].ko or "").strip()
+            and len(_HEAD_DROP.sub("", lines[k].ja)) >= 4]
+    out, seen = [], set()
+    for j in batch:
+        g = _grams(lines[j].ja)
+        if len(g) < 3:
+            continue
+        best, score = None, 0.0
+        for k, gk in done:
+            sc = len(g & gk) / max(len(g | gk), 1)
+            if sc > score:
+                best, score = k, sc
+        if best is not None and score >= 0.5 and best not in seen:
+            seen.add(best)
+            out.append((lines[best].ja, lines[best].ko))
+            if len(out) >= limit:
+                break
+    return out
+
+
 def copy_of(tr):
     """번역기 사본 (동시에 따로 부를 때 카운터·상태가 섞이지 않게)."""
     import copy
@@ -1142,6 +1171,10 @@ class ClaudeTranslator:
             if fixes:
                 parts.append("사용자가 고친 번역 (참고용, 이런 말투·표기로 맞추세요):\n" +
                              "\n".join(f"{a}  →  {b}" for a, b in fixes))
+        rep = repeated_lines(lines, batch, before)
+        if rep:
+            parts.append("앞에서 이미 옮긴 같은·비슷한 줄 (후렴·반복되는 말이면 같은 번역으로 맞추세요):\n" +
+                         "\n".join(f"{a}  →  {b}" for a, b in rep))
         parts.append("번역할 줄:\n" + "\n".join(f"{j + 1}. {lines[j].ja}" for j in batch))
         if after:
             parts.append("뒤 장면 (참고용, 번역하지 마세요):\n" + "\n".join(lines[j].ja for j in after))
