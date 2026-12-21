@@ -191,6 +191,9 @@
     }
 
     applyCues(lines, mode) {
+      // 자막을 띄운 영상은 다른 창(게임 등)을 눌러도 계속 재생되게: 일부 사이트는 창을 벗어나면 일부러 멈춘다
+      // (page.js 가 이 표시를 보고 '창이 가려짐/초점 잃음' 신호를 사이트에 안 보냄)
+      document.documentElement.dataset.jpsubKeep = "1";
       this.lines = lines.slice().sort((a, b) => a.s - b.s);
       this.mode = mode;
       this.capKey = null;

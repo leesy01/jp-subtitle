@@ -1,10 +1,14 @@
 // 사이트 자체 코드와 같은 곳(MAIN world)에서 돈다.
-// "미리 듣기" 중에만(<html data-jpsub-listening="1">) 사이트가 "창을 벗어남 / 탭이 가려짐"을
+// "미리 듣기" 중이거나(<html data-jpsub-listening="1">) 자막을 띄운 동안(data-jpsub-keep="1") 사이트가 "창을 벗어남 / 탭이 가려짐"을
 // 알아채 영상을 멈추지 못하게 한다. 미리 듣기가 끝나면 원래대로.
 (() => {
   if (window.__jpsubPage) return;
   window.__jpsubPage = true;
-  const on = () => document.documentElement && document.documentElement.dataset.jpsubListening === "1";
+  const on = () => {
+    const d = document.documentElement && document.documentElement.dataset;
+    // 미리 듣기 중이거나, 자막 메이커 자막을 띄운 영상이 있을 때 (사이트별로 확장을 꺼 두면 안 함)
+    return !!d && (d.jpsubListening === "1" || (d.jpsubKeep === "1" && d.jpsubOff === undefined));
+  };
 
   const desc = (o, k) => Object.getOwnPropertyDescriptor(o, k);
   const hidden = desc(Document.prototype, "hidden");
