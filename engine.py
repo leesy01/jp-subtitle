@@ -12,6 +12,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 from dataclasses import dataclass, field
 
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
@@ -83,12 +84,28 @@ def _deno_path():
         return None
 
 
-def ydl_opts(**extra):
+_IMP_HOSTS = set()      # 브라우저인 척해야 영상을 내주는 사이트 (한 번 겪으면 그 뒤로는 처음부터)
+
+
+def _host(url):
+    return urllib.parse.urlsplit(url or "").hostname or ""
+
+
+def _needs_impersonate(err):
+    return "impersonat" in str(err).lower()
+
+
+def ydl_opts(url=None, **extra):
     o = {"quiet": True, "no_warnings": True, "noplaylist": True, "noprogress": True,
          "ffmpeg_location": FFMPEG}
     d = _deno_path()
     if d:
         o["js_runtimes"] = {"deno": {"path": d}}
+    if url and _host(url) in _IMP_HOSTS:
+        # 일부 사이트(클라우드플레어 등)는 브라우저가 아니면 막음 → curl_cffi 로 크롬인 척 (yt-dlp[curl-cffi])
+        from yt_dlp.networking.impersonate import ImpersonateTarget
+        o["impersonate"] = ImpersonateTarget()
+        o["extractor_args"] = {"generic": {"impersonate": [""]}}
     o.update(extra)
     return o
 
@@ -115,11 +132,16 @@ def friendly_error(msg):
 def probe(url):
     """영상 정보만 (제목·길이·id). 받기 전에 확인용."""
     import yt_dlp
-    try:
-        with yt_dlp.YoutubeDL(ydl_opts(logger=_QuietLogger())) as y:
-            info = y.extract_info(url, download=False)
-    except yt_dlp.utils.DownloadError as e:
-        raise RuntimeError(friendly_error(str(e))) from None
+    for attempt in range(2):
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts(url, logger=_QuietLogger())) as y:
+                info = y.extract_info(url, download=False)
+            break
+        except yt_dlp.utils.DownloadError as e:
+            if attempt == 0 and _needs_impersonate(e) and _host(url) not in _IMP_HOSTS:
+                _IMP_HOSTS.add(_host(url))          # 브라우저인 척하고 한 번 더
+                continue
+            raise RuntimeError(friendly_error(str(e))) from None
     if info.get("live_status") == "is_live":
         raise RuntimeError("라이브 방송은 아직 끝나지 않아서 자막을 만들 수 없어요.")
     return info
@@ -166,18 +188,23 @@ def _download(url, formats, progress, stage, cancel, **extra):
     for i, fmt in enumerate(formats):
         if cancel and cancel.is_set():
             raise Cancelled()
-        opts = ydl_opts(format=fmt, logger=_QuietLogger(), concurrent_fragment_downloads=4,
-                        progress_hooks=[_ydl_hook(progress, stage, cancel)], **extra)
-        try:
-            with yt_dlp.YoutubeDL(opts) as y:
-                info = y.extract_info(url, download=True)
-                return info, y.prepare_filename(info)
-        except Cancelled:
-            raise
-        except yt_dlp.utils.DownloadError as e:
-            if isinstance(getattr(e, "exc_info", (None,))[1], Cancelled):
-                raise Cancelled()
-            last = e
+        for attempt in range(2):
+            opts = ydl_opts(url, format=fmt, logger=_QuietLogger(), concurrent_fragment_downloads=4,
+                            progress_hooks=[_ydl_hook(progress, stage, cancel)], **extra)
+            try:
+                with yt_dlp.YoutubeDL(opts) as y:
+                    info = y.extract_info(url, download=True)
+                    return info, y.prepare_filename(info)
+            except Cancelled:
+                raise
+            except yt_dlp.utils.DownloadError as e:
+                if isinstance((getattr(e, "exc_info", None) or (None, None))[1], Cancelled):
+                    raise Cancelled()
+                last = e
+                if attempt == 0 and _needs_impersonate(e) and _host(url) not in _IMP_HOSTS:
+                    _IMP_HOSTS.add(_host(url))      # 브라우저인 척하고 같은 방식으로 한 번 더
+                    continue
+                break
             if i < len(formats) - 1:
                 time.sleep(1.0)
                 continue

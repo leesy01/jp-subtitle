@@ -3,7 +3,7 @@ tkinterdnd2>=0.4
 faster-whisper>=1.1
 numpy
 imageio-ffmpeg
-yt-dlp[default]
+yt-dlp[default,curl-cffi]
 deno
 nvidia-cublas-cu12
 nvidia-cudnn-cu12>=9,<10
