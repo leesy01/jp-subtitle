@@ -691,7 +691,132 @@ CLAUDE_SYSTEM = """당신은 일본어 영상의 한국어 자막 번역가입�
 - 한 문장이 여러 줄로 쪼개져 있으면 한국어 어순에 맞게 앞뒤 줄에 자연스럽게 나눠 담습니다. 어미나 단어 끝 한두 글자만 있는 조각 줄은 그 글자만 따로 옮기지 말고, 앞 줄과 이어지는 말로 처리합니다.
 - 영어 등 다른 언어로 된 줄(노래 가사 등)도 똑같이 자연스러운 한국어로 옮깁니다.
 - "えー", "あの" 같은 군말만 있는 줄은 "음", "저기"처럼 짧게 옮깁니다. 빈 문자열로 두지 않습니다.
-- 설명, 주석, 괄호 속 원문, "(고개 숙이며)" 같은 지문은 붙이지 않습니다. 들리는 말만 옮깁니다."""
+- 설명, 주석, 괄호 속 원문, "(고개 숙이며)" 같은 지문은 붙이지 않습니다. 들리는 말만 옮깁니다.
+- "용어집"이 주어지면 그 표기를 그대로 씁니다. "지난 번역에서 쓴 표기"는 같은 이름일 때 표기를 맞추는 참고입니다. "사용자가 고친 번역"이 주어지면 그 말투와 표기를 따릅니다.
+- 답의 terms 에는 이번에 번역한 줄에 나온 고유명사(사람 이름·별명·호칭이 붙은 이름, 지명, 작품·게임·기술 이름, 회사·상품 이름)를 받아쓰기 원문에 적힌 그대로의 일본어와 정한 한국어 표기 쌍으로 넣습니다. 일반 단어나 받아쓰기가 잘못 들은 것으로 보이는 말은 넣지 않고, 없으면 빈 배열로 둡니다."""
+
+TERMS_SCHEMA = {"type": "array", "items": {
+    "type": "object", "properties": {"ja": {"type": "string"}, "ko": {"type": "string"}},
+    "required": ["ja", "ko"], "additionalProperties": False}}
+
+
+class Memory:
+    """번역 기억 (%APPDATA%\\JPSubtitle\\memory.json). 영상을 만들수록 쌓여 다음 번역에 쓰인다.
+    terms: 고유명사 표기 {일본어: {ko, n=나온 횟수, user=사용자가 정함}} — 번역할 때 Claude 가 알려 준 것을 모으고,
+           그 일본어가 이번 줄에 실제로 있을 때만 '용어집'으로 같이 보낸다 (처음 정한 표기를 계속 씀).
+    fixes: 사용자가 [자막 고치기]에서 고친 줄 {ja, old, ko} — 비슷한 줄을 옮길 때 '사용자가 고친 번역'으로 같이 보낸다.
+    이 컴퓨터에만 저장한다. 보낼 때도 이번 대사에 나온 말과 관련된 것만."""
+    MAX_TERMS = 3000
+    MAX_FIXES = 600
+
+    def __init__(self, path):
+        self.path = path
+        self.lock = threading.Lock()
+        try:
+            with open(path, encoding="utf-8") as fh:
+                d = json.load(fh)
+        except Exception:
+            d = {}
+        self.terms = d.get("terms") or {}
+        self.fixes = d.get("fixes") or []
+
+    def save(self):
+        with self.lock:
+            data = {"terms": self.terms, "fixes": self.fixes}
+            try:
+                os.makedirs(os.path.dirname(self.path), exist_ok=True)
+                tmp = self.path + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    json.dump(data, fh, ensure_ascii=False, indent=1)
+                os.replace(tmp, self.path)
+            except OSError:
+                pass
+
+    def learn_terms(self, pairs, text):
+        """Claude 가 알려 준 고유명사 표기를 모은다. 이번 줄에 실제로 있는 일본어만 (엉뚱한 것 방지)."""
+        changed = False
+        with self.lock:
+            for x in pairs or []:
+                try:
+                    ja, ko = str(x["ja"]).strip(), str(x["ko"]).strip()
+                except Exception:
+                    continue
+                if not (2 <= len(ja) <= 20 and 1 <= len(ko) <= 30) or ja not in text or ja == ko:
+                    continue
+                t = self.terms.get(ja)
+                if t is None:
+                    self.terms[ja] = {"ko": ko, "n": 1, "user": False, "at": time.time()}
+                elif t["ko"] == ko:
+                    t["n"] += 1
+                    t["at"] = time.time()
+                else:
+                    continue            # 이미 정한 표기가 있으면 그대로 (사용자가 바꾸면 그게 이김)
+                changed = True
+            if len(self.terms) > self.MAX_TERMS:
+                keep = sorted(self.terms.items(), key=lambda kv: (kv[1].get("user"), kv[1]["n"], kv[1]["at"]))
+                self.terms = dict(keep[len(self.terms) - self.MAX_TERMS:])
+        if changed:
+            self.save()
+
+    def set_term(self, ja, ko):
+        ja, ko = ja.strip(), ko.strip()
+        with self.lock:
+            if not ko:
+                self.terms.pop(ja, None)
+            elif ja:
+                old = self.terms.get(ja, {})
+                self.terms[ja] = {"ko": ko, "n": old.get("n", 0), "user": True, "at": time.time()}
+        self.save()
+
+    def add_fix(self, ja, old, ko):
+        ja, ko = ja.strip(), ko.strip()
+        if not ja or not ko or ko == (old or "").strip():
+            return
+        with self.lock:
+            self.fixes = [x for x in self.fixes if x["ja"] != ja]
+            self.fixes.append({"ja": ja, "old": (old or "").strip(), "ko": ko, "at": time.time()})
+            self.fixes = self.fixes[-self.MAX_FIXES:]
+        self.save()
+
+    def hints(self, text, max_terms=40, max_fixes=8):
+        """이번에 보낼 용어집·고친 예. text = 이번 묶음(+앞뒤) 일본어."""
+        with self.lock:
+            terms = [(ja, t) for ja, t in self.terms.items() if ja in text]
+            terms.sort(key=lambda kv: (not kv[1].get("user"), -len(kv[0])))
+            terms = [(ja, t["ko"], bool(t.get("user"))) for ja, t in terms[:max_terms]]
+            grams = {text[i:i + 2] for i in range(len(text) - 1)}
+            scored = []
+            for k, x in enumerate(self.fixes):
+                j = x["ja"]
+                g = {j[i:i + 2] for i in range(len(j) - 1)}
+                score = len(g & grams) / max(1, len(g))
+                if j in text:
+                    score = 2.0
+                if score >= 0.5:
+                    scored.append((score, k, x))
+            scored.sort(key=lambda s: (-s[0], -s[1]))
+            fixes = [(x["ja"], x["ko"]) for _, _, x in scored[:max_fixes]]
+            if len(fixes) < 3:          # 관련 있는 게 적으면 최근에 고친 것 몇 개 (말투 참고)
+                for x in reversed(self.fixes[-6:]):
+                    if len(fixes) >= 3:
+                        break
+                    if (x["ja"], x["ko"]) not in fixes:
+                        fixes.append((x["ja"], x["ko"]))
+        return terms, fixes
+
+
+MEMORY_PATH = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "JPSubtitle", "memory.json")
+_memory = None
+
+
+def memory():
+    """번역 기억 (앱 전체에서 하나). 시험할 땐 JPSUB_MEMORY=off 로 끔 → None."""
+    global _memory
+    if os.environ.get("JPSUB_MEMORY", "").lower() == "off":
+        return None
+    if _memory is None:
+        _memory = Memory(os.environ.get("JPSUB_MEMORY") or MEMORY_PATH)
+    return _memory
 
 
 class ClaudeTranslator:
@@ -745,7 +870,8 @@ class ClaudeTranslator:
             "properties": {"lines": {"type": "array", "items": {
                 "type": "object",
                 "properties": {"n": {"type": "integer"}, "ko": {"type": "string"}},
-                "required": ["n", "ko"], "additionalProperties": False}}},
+                "required": ["n", "ko"], "additionalProperties": False}},
+                "terms": TERMS_SCHEMA},
             "required": ["lines"], "additionalProperties": False,
         }
         try:
@@ -772,6 +898,7 @@ class ClaudeTranslator:
             self.last_fail = "format"
             return {}
         self.last_fail = ""
+        self.last_terms = data.get("terms") or []
         return {int(x["n"]): x["ko"].strip() for x in data.get("lines", []) if int(x["n"]) in ids}
 
     FIRST_BATCH = 8     # 첫 묶음은 작게 → 번역 도중 바로 볼 때 첫 한국어 자막이 몇 초 만에 나옴
@@ -877,13 +1004,30 @@ class ClaudeTranslator:
             parts.append("앞 장면 (참고용, 번역하지 마세요):\n" + "\n".join(
                 f"{lines[j].ja}  →  {lines[j].ko}" if (lines[j].ko or "").strip() else lines[j].ja
                 for j in before))      # 다른 덩어리가 아직 안 옮긴 줄은 일본어만
-        parts.append("번역할 줄:\n" + "\n".join(f"{j + 1}. {lines[j].ja}" for j in batch))
         after = range(end, min(n, end + self.CONTEXT_AFTER))
+        mem = memory()
+        here = "\n".join(lines[j].ja for j in batch)
+        if mem is not None:     # 지난 영상들에서 배운 표기 · 사용자가 고친 번역 (이번 대사와 관련된 것만)
+            terms, fixes = mem.hints("\n".join(lines[j].ja for j in [*before, *batch, *after]))
+            fixed = [(a, b) for a, b, u in terms if u]
+            seen = [(a, b) for a, b, u in terms if not u]
+            if fixed:
+                parts.append("용어집 (사용자가 정한 표기, 그대로 쓰세요):\n" + "\n".join(f"{a} → {b}" for a, b in fixed))
+            if seen:
+                parts.append("지난 번역에서 쓴 표기 (같은 이름이면 이 표기로 맞추되, 받아쓰기가 잘못 들은 말이면 따르지 마세요):\n" +
+                             "\n".join(f"{a} → {b}" for a, b in seen))
+            if fixes:
+                parts.append("사용자가 고친 번역 (참고용, 이런 말투·표기로 맞추세요):\n" +
+                             "\n".join(f"{a}  →  {b}" for a, b in fixes))
+        parts.append("번역할 줄:\n" + "\n".join(f"{j + 1}. {lines[j].ja}" for j in batch))
         if after:
             parts.append("뒤 장면 (참고용, 번역하지 마세요):\n" + "\n".join(lines[j].ja for j in after))
         parts.append(f"{batch[0] + 1}번부터 {batch[-1] + 1}번까지 {len(batch)}줄을 모두 번역하세요.")
         ids = {j + 1 for j in batch}
+        self.last_terms = []
         got = self._ask("\n\n".join(parts), ids)
+        if mem is not None and self.last_terms:
+            mem.learn_terms(self.last_terms, here)
         missing = ids - set(got)
         if missing and len(missing) < len(ids):       # 몇 줄 빠졌으면 그 줄만 다시
             retry = "\n".join(f"{j}. {lines[j - 1].ja}" for j in sorted(missing))
@@ -940,7 +1084,7 @@ class ClaudeSubTranslator(ClaudeTranslator):
             raise TranslateError("Claude Code 를 찾지 못했어요. Claude Code 가 설치돼 있어야 해요.")
         schema = {"type": "object", "properties": {"lines": {"type": "array", "items": {
             "type": "object", "properties": {"n": {"type": "integer"}, "ko": {"type": "string"}},
-            "required": ["n", "ko"], "additionalProperties": False}}},
+            "required": ["n", "ko"], "additionalProperties": False}}, "terms": TERMS_SCHEMA},
             "required": ["lines"], "additionalProperties": False}
         cmd = [self.cli, "-p", "--model", CLAUDE_MODEL, "--output-format", "json", "--tools", "",
                "--no-session-persistence", "--strict-mcp-config", "--setting-sources", "",
@@ -981,6 +1125,7 @@ class ClaudeSubTranslator(ClaudeTranslator):
             self.last_fail = "refusal" if d.get("stop_reason") == "refusal" else "format"
             return {}
         self.last_fail = ""
+        self.last_terms = data.get("terms") or []
         return {int(x["n"]): str(x["ko"]).strip() for x in data.get("lines", []) if int(x["n"]) in ids}
 
 

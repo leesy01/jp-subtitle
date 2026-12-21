@@ -341,6 +341,8 @@ class App:
         ctk.CTkLabel(head, text="  일본어 영상 → 한국어 자막", font=f(12), text_color=C["sub"]).pack(side="left", pady=(6, 0))
         ctk.CTkButton(head, text="⚙ 설정", width=70, height=30, font=f(12), fg_color=C["btn"],
                       hover_color=C["btn_h"], command=self.open_settings).pack(side="right")
+        ctk.CTkButton(head, text="📖 용어집", width=80, height=30, font=f(12), fg_color=C["btn"],
+                      hover_color=C["btn_h"], command=self.open_glossary).pack(side="right", padx=(0, 6))
         self.head = head
 
         # 링크 입력
@@ -956,6 +958,9 @@ class App:
                               command=lambda it=h: self.confirm_delete(it)).pack(side="right", padx=(4, 0))
                 ctk.CTkButton(row, text="▶ 열기", width=64, command=lambda u=h["url"]: self.open_url(u),
                               state="normal" if h["url"] else "disabled", **bkw).pack(side="right", padx=(4, 0))
+                if not h.get("partial") and h.get("translated"):
+                    ctk.CTkButton(row, text="고치기", width=52, command=lambda it=h: self.open_editor(it),
+                                  **bkw).pack(side="right", padx=(4, 0))
                 if not h.get("partial") and h.get("missing") and has_key:     # 빠진 줄만 다시 번역
                     ctk.CTkButton(row, text="번역", width=48, fg_color=C["accent"], hover_color=C["accent_h"],
                                   height=30, font=f(11),
@@ -974,6 +979,9 @@ class App:
                           **bkw).pack(side="right", padx=(4, 0))
             ctk.CTkButton(row, text="폴더", width=48, command=lambda p=h["video_path"]: self.show_in_folder(p),
                           **bkw).pack(side="right", padx=(4, 0))
+            if h.get("translated") and (JOBS_DIR / f"{h['id']}.json").exists():
+                ctk.CTkButton(row, text="고치기", width=52, command=lambda it=h: self.open_editor(it),
+                              **bkw).pack(side="right", padx=(4, 0))
             if not h.get("translated") and has_key:
                 ctk.CTkButton(row, text="번역", width=48, fg_color=C["accent"], hover_color=C["accent_h"],
                               height=30, font=f(11),
@@ -1073,6 +1081,43 @@ class App:
             self.set_progress_text(f"{d['left']}줄은 Claude 가 번역을 거절해서 일본어로 남았어요.", C["warn"])
         else:
             self.set_progress_text(f"{d['left']}줄은 아직 번역이 안 됐어요. 잠시 뒤 [번역] 을 다시 눌러 주세요.", C["warn"])
+
+    def open_glossary(self):
+        import editor
+        if getattr(self, "gloss_win", None) and self.gloss_win.exists():
+            self.gloss_win.win.lift()
+            return
+        self.gloss_win = editor.GlossaryWindow(self.root, C, FONT)
+
+    def open_editor(self, item):
+        """자막 고치기: 고친 줄은 자막 파일에 바로 쓰고 번역 기억에 남긴다."""
+        import editor
+        if getattr(self, "edit_win", None) and self.edit_win.exists():
+            self.edit_win.win.destroy()
+        if item.get("web"):
+            with open(item["path"], encoding="utf-8") as fh:
+                d = json.load(fh)
+            lines = [engine.Line(l["s"], l["e"], l["ja"], l.get("ko", "")) for l in d["lines"]]
+
+            def save(lines):
+                with open(item["path"], encoding="utf-8") as fh:
+                    d = json.load(fh)
+                d["lines"] = [{"s": l.start, "e": l.end, "ja": l.ja, "ko": l.ko} for l in lines]
+                tmp = item["path"] + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    json.dump(d, fh, ensure_ascii=False)
+                os.replace(tmp, item["path"])
+                self.refresh_list()
+        else:
+            lines = read_lines(item["id"])
+
+            def save(lines):
+                save_lines(item["id"], lines)
+                engine.write_srt(item["srt_path"], lines, self.cfg["srt_mode"])
+        if not lines:
+            return
+        self.edit_win = editor.EditorWindow(self.root, C, FONT, item.get("title", ""), lines, save,
+                                            self.open_glossary)
 
     def translate_item(self, item):
         if self.busy:
