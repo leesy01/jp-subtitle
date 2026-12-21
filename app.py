@@ -782,7 +782,7 @@ class App:
             else:
                 self.set_progress_text(f"받아쓰기 {int(p * 100)}%  ·  {el}초\n「{elide(msg, 60)}」")
         elif stage == "translate" and msg and p > 0:
-            self.set_progress_text(f"번역 {int(p * 100)}%  ·  {el}초\n「{elide(msg, 60)}」")
+            self.set_progress_text(f"번역 {int(p * 100)}%  ·  {el}초{self.eta_text(p)}\n「{elide(msg, 60)}」")
         elif stage == "audio" and self.auto_job:
             self.set_progress_text(f"{msg}  ·  {el // 60}분 {el % 60}초\n최소화된 크롬 창에서 듣고 있어요. 다른 걸 하셔도 돼요.")
         elif stage == "audio" and self.local_job:
@@ -791,6 +791,20 @@ class App:
             self.set_progress_text(f"소리 받는 중… {int(p * 100)}%  ·  {el}초")
         elif msg:
             self.set_progress_text(f"{msg}  ·  {el}초")
+
+    def eta_text(self, p):
+        """번역 남은 시간 (번역이 시작된 뒤 속도로 어림). 처음 몇 %는 들쭉날쭉해서 안 보여 줌."""
+        now = time.time()
+        st = getattr(self, "_eta", None)
+        if st is None or p < st[1]:         # 새 번역 시작
+            self._eta = st = (now, p)
+        t0, p0 = st
+        if p - p0 < 0.05 or now - t0 < 3:
+            return ""
+        left = (now - t0) / (p - p0) * (1 - p)
+        if left < 1:
+            return ""
+        return f"  ·  약 {int(left)}초 남음" if left < 60 else f"  ·  약 {int(left // 60) + 1}분 남음"
 
     def note_cpu(self):
         """CPU 로 돈다는 걸 errors.txt 에 한 번 남김 (친구 PC 에서 왜 느린지 알 수 있게)."""
@@ -879,7 +893,7 @@ class App:
             self.set_progress_text(f"받아쓰기 {int(p * 100)}%" + (f"\n「{elide(msg, 60)}」" if msg and p > 0 else ""))
         elif d["stage"] == "translate":
             self.bar.set(0.9 + 0.1 * p)
-            self.set_progress_text(d.get("msg") if p == 0 and d.get("msg") else f"번역 {int(p * 100)}%")
+            self.set_progress_text(d.get("msg") if p == 0 and d.get("msg") else f"번역 {int(p * 100)}%{self.eta_text(p)}")
 
     def on_web_done(self, d):
         self.refresh_list()

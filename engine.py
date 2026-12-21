@@ -9,6 +9,7 @@ import re
 import shutil
 import site
 import subprocess
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
@@ -240,6 +241,9 @@ def get_model():
     global _model, DEVICE, DEVICE_WHY
     with _model_lock:
         if _model is None:
+            lm = sys.modules.get("local_mt")
+            if lm is not None:      # 켜 둔 번역 프로그램(그래픽카드 메모리 약 6GB)을 먼저 끈다 — 8GB 그래픽카드에서 받아쓰기가 CPU 로 밀리지 않게
+                lm.shutdown()
             from faster_whisper import WhisperModel
             err = None
             # GTX 10xx(파스칼)처럼 float16 을 못 하는 그래픽카드는 float16 에서 오류 → 예전엔 바로 CPU 로 떨어졌음.

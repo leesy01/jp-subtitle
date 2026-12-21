@@ -1,7 +1,8 @@
 """내 컴퓨터로 번역 (무료, 한도 없음): Tencent Hy-MT3 7B 번역 모델을 llama.cpp 로 이 컴퓨터 그래픽카드에서 돌린다.
 
 - 처음 쓸 때 번역 프로그램(llama.cpp, 약 0.8GB)과 모델(약 5.1GB)을 %LOCALAPPDATA%\\JPSubtitle\\local-mt 에 받는다.
-- 번역할 때만 번역 서버를 띄우고, 끝나면 끈다 (그래픽카드 메모리를 받아쓰기·게임에 돌려줌).
+- 번역할 때만 번역 서버를 띄우고, 다 쓰고 90초 동안 안 쓰면 끈다 (그래픽카드 메모리를 받아쓰기·게임에 돌려줌).
+  앱이 꺼지면 Windows 작업 개체로 같이 꺼진다.
 - 한 줄씩 번역한다 (2026-12-21 비교: 앞 줄을 맥락으로 줘도 나아지지 않음). 4줄을 동시에.
 2026-12-21 비교 (같은 493줄 블라인드 채점): Claude 4.43 · Hy-MT3 7B 4.28 · 1줄 0.16초 (2시간 영상 3~4분).
 """
@@ -38,7 +39,7 @@ PROMPT = ("Translate the following text into Korean. Note that you should only o
 TERMS_PROMPT = "Reference the following translations:{pairs}"
 SAMPLING = {"temperature": 0.7, "top_p": 0.6, "top_k": 20, "repeat_penalty": 1.05}   # 모델 안내 그대로
 PARALLEL = 4
-_LOCK = threading.Lock()          # 번역 서버는 한 번에 하나 (링크 작업과 크롬 작업이 겹쳐도 그래픽카드 메모리 한 벌)
+_LOCK = threading.Lock()          # 받기·번역 서버 켜기는 한 번에 하나 (링크 작업과 크롬 작업이 겹쳐도 서버는 한 벌을 같이 씀)
 
 
 def installed():
@@ -122,22 +123,59 @@ def _free_port():
         return s.getsockname()[1]
 
 
+def _kill_with_us(proc):
+    """앱이 어떻게 꺼지든(업데이트 뒤 os._exit 포함) 번역 프로그램도 같이 꺼지게 Windows 작업 개체에 묶는다."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateJobObjectW.restype = wintypes.HANDLE
+        k32.OpenProcess.restype = wintypes.HANDLE
+
+        class _Limit(ctypes.Structure):
+            _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
+                        ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                        ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+                        ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD),
+                        ("SchedulingClass", wintypes.DWORD)]
+
+        class _Io(ctypes.Structure):
+            _fields_ = [(n, ctypes.c_uint64) for n in ("r", "w", "o", "rb", "wb", "ob")]
+
+        class _Ext(ctypes.Structure):
+            _fields_ = [("Basic", _Limit), ("Io", _Io), ("ProcessMemoryLimit", ctypes.c_size_t),
+                        ("JobMemoryLimit", ctypes.c_size_t), ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                        ("PeakJobMemoryUsed", ctypes.c_size_t)]
+        job = k32.CreateJobObjectW(None, None)
+        info = _Ext()
+        info.Basic.LimitFlags = 0x2000          # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info))
+        h = k32.OpenProcess(0x0101, False, proc.pid)        # PROCESS_SET_QUOTA | PROCESS_TERMINATE
+        k32.AssignProcessToJobObject(job, h)
+        k32.CloseHandle(h)
+        return job              # 핸들을 닫지 않고 쥐고 있음 → 우리 프로세스가 끝나면 Windows 가 닫으며 같이 끔
+    except Exception:           # noqa: BLE001 — 안 돼도 번역은 됨 (끌 때 직접 끔)
+        return None
+
+
 class _Server:
-    """llama-server 를 잠깐 띄운다. with 블록이 끝나면 끈다."""
+    """llama-server 하나."""
 
     def __init__(self):
         self.port = _free_port()
-        self.proc = self.log = None
+        self.proc = self.log = self.job = None
 
-    def __enter__(self):
+    def start(self):
         self.log = log = open(HOME / "server.log", "w", encoding="utf-8", errors="replace")
         self.proc = subprocess.Popen(
             [str(SERVER), "-m", str(MODEL), "--host", "127.0.0.1", "--port", str(self.port),
              "-c", str(2048 * PARALLEL), "-np", str(PARALLEL), "--jinja", "--no-webui"],
             stdout=log, stderr=subprocess.STDOUT, cwd=str(LLAMA_DIR), creationflags=engine.CREATE_NO_WINDOW)
+        self.job = _kill_with_us(self.proc)
         t0 = time.time()
         while True:
             if self.proc.poll() is not None:
+                self.stop()
                 raise TranslateError("내 컴퓨터 번역 프로그램이 켜지지 않았어요. 그래픽카드 메모리가 부족할 수 있어요 "
                                      "(게임을 끄고 다시 해 보세요).", retry=True)
             try:
@@ -147,27 +185,87 @@ class _Server:
             except Exception:       # noqa: BLE001 — 아직 불러오는 중
                 pass
             if time.time() - t0 > 300:
-                self.__exit__()
+                self.stop()
                 raise TranslateError("내 컴퓨터 번역 프로그램이 너무 오래 켜지지 않아요.", retry=True)
             time.sleep(0.5)
 
-    def __exit__(self, *exc):
+    def alive(self):
+        return self.proc is not None and self.proc.poll() is None
+
+    def stop(self):
         if self.proc and self.proc.poll() is None:
             self.proc.terminate()
             try:
                 self.proc.wait(10)
             except subprocess.TimeoutExpired:
                 self.proc.kill()
-        if getattr(self, "log", None):
+        if self.log:
             self.log.close()
+            self.log = None
 
-    def ask(self, content):
-        body = {"messages": [{"role": "user", "content": content}], "max_tokens": 256, **SAMPLING}
+    def ask(self, content, **sampling):
+        body = {"messages": [{"role": "user", "content": content}], "max_tokens": 256, **SAMPLING, **sampling}
         req = urllib.request.Request(f"http://127.0.0.1:{self.port}/v1/chat/completions",
                                      json.dumps(body).encode("utf-8"), {"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=120) as r:
             d = json.load(r)
         return (d["choices"][0]["message"].get("content") or "").strip()
+
+
+IDLE_SECS = 90          # 다 쓰고 이만큼 아무도 안 쓰면 끈다 (연달아 번역·다시 번역할 때 모델을 다시 안 불러오게)
+_pool = {"srv": None, "users": 0, "timer": None}
+_POOL_LOCK = threading.Lock()
+
+
+class _Use:
+    """with _Use(progress) as srv: — 켜져 있으면 그대로 쓰고, 없으면 켠다. 끝나면 IDLE_SECS 뒤에 끔."""
+
+    def __init__(self, progress=None, cancel=None):
+        self.progress, self.cancel = progress, cancel
+
+    def __enter__(self):
+        with _LOCK:                 # 받기·켜기는 한 번에 하나
+            install(self.progress, self.cancel)
+            with _POOL_LOCK:
+                if _pool["timer"]:
+                    _pool["timer"].cancel()
+                    _pool["timer"] = None
+                srv = _pool["srv"]
+                if srv is not None and not srv.alive():
+                    srv.stop()
+                    srv = _pool["srv"] = None
+            if srv is None:
+                if self.progress:
+                    self.progress("translate", 0.0, "내 컴퓨터 번역 준비 중… (모델 불러오는 중)")
+                srv = _Server().start()
+                with _POOL_LOCK:
+                    _pool["srv"] = srv
+            with _POOL_LOCK:
+                _pool["users"] += 1
+        self.srv = srv
+        return srv
+
+    def __exit__(self, *exc):
+        with _POOL_LOCK:
+            _pool["users"] -= 1
+            if _pool["users"] <= 0 and _pool["srv"] is not None:
+                t = _pool["timer"] = threading.Timer(IDLE_SECS, shutdown)
+                t.daemon = True
+                t.start()
+
+
+def shutdown():
+    """번역 프로그램을 끈다 (쓰는 중이면 그대로 둠)."""
+    with _POOL_LOCK:
+        if _pool["users"] > 0:
+            return
+        srv, _pool["srv"], _pool["timer"] = _pool["srv"], None, None
+    if srv is not None:
+        srv.stop()
+
+
+def running():
+    return _pool["srv"] is not None and _pool["srv"].alive()
 
 
 def _clean(text):
@@ -188,10 +286,8 @@ class LocalTranslator:
 
     def check(self, progress=None):
         """받기(없으면) + 한 줄 시험 번역. 모델 표시 이름을 돌려준다."""
-        with _LOCK:
-            install(progress)
-            with _Server() as srv:
-                out = _clean(srv.ask(PROMPT.format(text="こんにちは。今日はよろしくお願いします。")))
+        with _Use(progress) as srv:
+            out = _clean(srv.ask(PROMPT.format(text="こんにちは。今日はよろしくお願いします。")))
         if not out:
             raise TranslateError("시험 번역이 비어 있어요.")
         return f"Hy-MT3 7B · 시험 번역: {out}"
@@ -206,6 +302,17 @@ class LocalTranslator:
             if pairs:
                 return TERMS_PROMPT.format(pairs="\n".join(pairs)) + "\n\n" + PROMPT.format(text=text)
         return PROMPT.format(text=text)
+
+    def retranslate(self, text, avoid=(), progress=None):
+        """한 줄을 다시 (고치기 창의 [다시]). avoid 와 다른 번역이 나올 때까지 조금 더 자유롭게 몇 번."""
+        mem = engine.memory()
+        with _Use(progress) as srv:
+            out = ""
+            for temp in (0.9, 1.0, 1.1, 1.2, 1.3, 1.4):     # 평소(top_p 0.6)보다 넓게 골라 다른 번역이 나오게
+                out = _clean(srv.ask(self._content(text, mem), temperature=temp, top_p=0.95, top_k=80))
+                if out and out not in avoid:
+                    return out
+        return out
 
     def translate(self, lines, progress=None, cancel=None, only_missing=False):
         self.failed, self.fail_reasons = 0, {}
@@ -223,45 +330,56 @@ class LocalTranslator:
                     todo.remove(j)
             if not todo:
                 return
-        with _LOCK:
-            install(progress, cancel)
-            if progress:
-                progress("translate", 0.0, "내 컴퓨터 번역 준비 중… (모델 불러오는 중)")
-            with _Server() as srv:
-                done = [0]
-                lock = threading.Lock()
-                stop = threading.Event()
+        # 같은 원문은 한 번만 (인사·후렴이 줄마다 다르게 번역되지 않게, 그만큼 빠르게)
+        same = {}
+        for j in todo:
+            same.setdefault(lines[j].ja.strip(), []).append(j)
+        known = {l.ja.strip(): l.ko for l in lines if (l.ko or "").strip()}       # 이미 번역된 같은 줄
+        uniq = []
+        for ja, js in same.items():
+            if only_missing and ja in known:
+                for j in js:
+                    lines[j].ko = known[ja]
+            else:
+                uniq.append(js)
+        if not uniq:
+            return
+        with _Use(progress, cancel) as srv:
+            done = [0]
+            lock = threading.Lock()
+            stop = threading.Event()
 
-                def one(j):
-                    if stop.is_set() or (cancel is not None and cancel.is_set()):
-                        return
-                    text = lines[j].ja
-                    out = ""
-                    for attempt in range(2):
-                        try:
-                            out = _clean(srv.ask(self._content(text, mem)))
-                            break
-                        except Exception:       # noqa: BLE001
-                            if srv.proc.poll() is not None:
-                                stop.set()
-                                return
-                            time.sleep(1)
-                    if out:
+            def one(js):
+                if stop.is_set() or (cancel is not None and cancel.is_set()):
+                    return
+                text = lines[js[0]].ja
+                out = ""
+                for attempt in range(2):
+                    try:
+                        out = _clean(srv.ask(self._content(text, mem)))
+                        break
+                    except Exception:       # noqa: BLE001
+                        if not srv.alive():
+                            stop.set()
+                            return
+                        time.sleep(1)
+                if out:
+                    for j in js:
                         lines[j].ko = out
-                    with lock:
-                        done[0] += 1
-                        n = done[0]
-                    if progress and (n % 4 == 0 or n == len(todo)):
-                        progress("translate", n / len(todo), out)
+                with lock:
+                    done[0] += 1
+                    n = done[0]
+                if progress and (n % 4 == 0 or n == len(uniq)):
+                    progress("translate", n / len(uniq), out)
 
-                with ThreadPoolExecutor(PARALLEL) as ex:
-                    list(ex.map(one, todo))
-                if cancel is not None and cancel.is_set():
-                    raise Cancelled()
-                if stop.is_set():
-                    left = sum(1 for j in todo if not (lines[j].ko or "").strip())
-                    raise TranslateError(f"내 컴퓨터 번역 프로그램이 도중에 멈췄어요 ({left}줄 남음). "
-                                         "그래픽카드 메모리가 부족했을 수 있어요.", retry=True)
+            with ThreadPoolExecutor(PARALLEL) as ex:
+                list(ex.map(one, uniq))
+            if cancel is not None and cancel.is_set():
+                raise Cancelled()
+            if stop.is_set():
+                left = sum(1 for j in todo if not (lines[j].ko or "").strip())
+                raise TranslateError(f"내 컴퓨터 번역 프로그램이 도중에 멈췄어요 ({left}줄 남음). "
+                                     "그래픽카드 메모리가 부족했을 수 있어요.", retry=True)
         left = sum(1 for j in todo if not (lines[j].ko or "").strip())
         if left:
             self.failed = left

@@ -1,7 +1,7 @@
 """자막 고치기 창 · 용어집 창.
 고친 줄은 자막 파일에 바로 반영하고, 번역 기억(engine.memory)에 남겨 다음 번역 때 똑같은 줄은 고친 대로 쓴다.
 용어집에 정한 표기는 그 일본어가 나오면 꼭 그 표기로 번역한다."""
-import time
+import threading
 import tkinter as tk
 
 import customtkinter as ctk
@@ -42,6 +42,7 @@ class EditorWindow(_Win):
     def __init__(self, parent, C, font, title, lines, on_save, open_glossary):
         self.lines, self.on_save = lines, on_save
         self.edits = {}                 # 줄 번호 → 고친 한국어 (저장 전)
+        self.tried = {}                 # 줄 번호 → [다시] 로 이미 받아 본 번역 (같은 걸 또 내지 않게)
         self.page = 0
         self.view = list(range(len(lines)))
         w = self._make(parent, C, font, "자막 고치기", "860x700")
@@ -55,7 +56,8 @@ class EditorWindow(_Win):
         ctk.CTkButton(top, text="📖 용어집", width=84, height=30, font=f(12), fg_color=C["btn"],
                       hover_color=C["btn_h"], command=open_glossary).pack(side="right")
         ctk.CTkLabel(w, text="이상한 번역을 고쳐 [저장]을 누르면 자막에 바로 반영되고, 다음 번역부터 똑같은 줄은 고친 대로 옮겨요.\n"
-                            "이름 표기를 정하려면 [용어집]에 넣어 주세요 (예: ほしこ → 호시코).",
+                            "[다시] 를 누르면 그 줄을 다르게 번역해 봐요 (여러 번 눌러도 돼요). "
+                            "이름 표기는 [용어집]에 (예: ほしこ → 호시코).",
                      font=f(11), text_color=C["sub"], justify="left", anchor="w").pack(fill="x", padx=18)
 
         srow = ctk.CTkFrame(w, fg_color="transparent")
@@ -133,7 +135,11 @@ class EditorWindow(_Win):
             e.insert(0, self.edits.get(i, l.ko or ""))
             if i in self.edits:
                 e.configure(highlightbackground=C["warn"])
-            e.grid(row=r, column=2, sticky="ew", padx=(4, 8), pady=4, ipady=5)
+            e.grid(row=r, column=2, sticky="ew", padx=(4, 2), pady=4, ipady=5)
+            b = ctk.CTkButton(self.body, text="다시", width=40, height=28, font=f(11), fg_color=C["btn"],
+                              hover_color=C["btn_h"])
+            b.configure(command=lambda i=i, e=e, b=b: self._retranslate(i, e, b))
+            b.grid(row=r, column=3, sticky="n", padx=(0, 6), pady=4)
             e.bind("<KeyRelease>", lambda ev, e=e, i=i: e.configure(
                 highlightbackground=self.C["warn"] if e.get().strip() != (self.lines[i].ko or "").strip()
                 else self.C["line"]))
@@ -142,6 +148,46 @@ class EditorWindow(_Win):
             self.body._parent_canvas.yview_moveto(0)
         except Exception:
             pass
+
+    def _retranslate(self, i, e, b):
+        """[다시]: 그 줄을 다시 번역해 칸에 넣는다 (저장은 [저장] 을 눌러야). 번역 프로그램이 꺼져 있으면 처음엔 10~30초."""
+        import local_mt
+        if not local_mt.installed():
+            self.status.configure(text="번역 모델이 아직 없어요. ⚙ 설정 → [미리 받기] 를 먼저 눌러 주세요.",
+                                  text_color=self.C["warn"])
+            return
+        l = self.lines[i]
+        avoid = {e.get().strip(), (l.ko or "").strip()} | self.tried.setdefault(i, set())
+        b.configure(state="disabled", text="…")
+        warm = local_mt.running()
+        self.status.configure(text="다시 번역하는 중…" + ("" if warm else " (번역 모델을 불러오는 중이라 10~30초)"),
+                              text_color=self.C["sub"])
+
+        def run():
+            try:
+                out, err = local_mt.LocalTranslator().retranslate(l.ja, avoid), ""
+            except Exception as ex:     # noqa: BLE001
+                out, err = "", str(ex)
+
+            def done():
+                if not self.exists():
+                    return
+                if b.winfo_exists():
+                    b.configure(state="normal", text="다시")
+                if err or not out:
+                    self.status.configure(text=f"다시 번역하지 못했어요. {err}", text_color=self.C["bad"])
+                    return
+                self.tried[i].add(out)
+                if e.winfo_exists():
+                    e.delete(0, "end")
+                    e.insert(0, out)
+                    e.configure(highlightbackground=self.C["warn"] if out != (l.ko or "").strip() else self.C["line"])
+                else:                       # 그새 다른 쪽으로 넘겼으면 고친 줄로만 기억
+                    self.edits[i] = out
+                self.status.configure(text="다시 번역했어요. 마음에 들면 [저장], 아니면 [다시] 를 한 번 더.",
+                                      text_color=self.C["ok"])
+            self.win.after(0, done)
+        threading.Thread(target=run, daemon=True).start()
 
     def save(self):
         self._collect()
@@ -162,7 +208,7 @@ class EditorWindow(_Win):
             return
         self.edits = {}
         self._show()
-        self.status.configure(text=f"✔ {n}줄 고쳤어요. 다음 번역부터 참고해요.", text_color=self.C["ok"])
+        self.status.configure(text=f"✔ {n}줄 고쳤어요. 똑같은 줄은 다음 번역부터 이렇게 옮겨요.", text_color=self.C["ok"])
 
     def close(self):
         self._collect()
