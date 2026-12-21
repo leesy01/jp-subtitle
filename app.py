@@ -322,7 +322,7 @@ class App:
         self.busy = False
         self.cancel = None
         self.started_at = 0.0
-        self.pending = []           # 기다리는 영상 파일들 (여러 개 넣었을 때 하나씩)
+        self.pending = []           # 기다리는 차례: ("file", 경로) · ("url", 링크) — 여러 개 넣으면 하나씩
         self.local_job = False
         self.auto_job = False       # 크롬에서 알아서 나눠 듣는 중
 
@@ -403,6 +403,7 @@ class App:
         self.cancel_btn = ctk.CTkButton(prow, text="취소", width=60, height=28, font=f(11), fg_color=C["btn"],
                                         hover_color=C["btn_h"], command=self.do_cancel)
         self.cancel_btn.pack(side="right")
+        self.queue_lbl = ctk.CTkLabel(pc, text="", font=f(11), text_color=C["accent"], anchor="w")
 
         # 최근
         lhead = ctk.CTkFrame(r, fg_color="transparent")
@@ -493,28 +494,55 @@ class App:
         """영상 파일들을 줄 세우고, 쉬고 있으면 바로 시작."""
         good = [os.path.abspath(p) for p in paths if engine.is_media_file(p)]
         bad = len(paths) - len(good)
-        known = {os.path.normcase(p) for p in self.pending}
+        known = {os.path.normcase(v) for _k, v in self.pending}
         for p in good:
             if os.path.normcase(p) not in known:
-                self.pending.append(p)
+                self.pending.append(("file", p))
                 known.add(os.path.normcase(p))
         if not good:
             self.show_progress_card()
             self.set_progress_text("영상 파일이 아니에요. mp4·mkv·avi 같은 영상(또는 mp3 같은 소리) 파일을 넣어 주세요.", C["bad"])
             return
         if self.busy:
-            self.set_progress_text(f"다음 차례로 {len(self.pending)}개 기다리는 중" + (f" (영상이 아닌 파일 {bad}개는 뺐어요)" if bad else ""))
+            self.show_queue(f" (영상이 아닌 파일 {bad}개는 뺐어요)" if bad else "")
             return
         self.next_file()
 
+    def add_urls(self, urls):
+        """링크 여러 개를 줄 세운다 (만드는 중에 넣어도 됨). 새로 넣은 개수를 돌려준다."""
+        known = {v for _k, v in self.pending}
+        n = 0
+        for u in urls:
+            if u not in known:
+                self.pending.append(("url", u))
+                known.add(u)
+                n += 1
+        return n
+
+    def show_queue(self, extra=""):
+        """만드는 중에 차례를 넣었을 때 알려 줌 (진행 글 아래 따로)."""
+        if self.pending:
+            self.queue_lbl.configure(text=f"다음 차례 {len(self.pending)}개 기다리는 중{extra}  (취소하면 같이 빠져요)")
+            if not self.queue_lbl.winfo_manager():
+                self.queue_lbl.pack(fill="x", padx=16, pady=(0, 10))
+        elif self.queue_lbl.winfo_manager():
+            self.queue_lbl.pack_forget()
+
     def next_file(self):
         if self.busy or not self.pending:
+            self.show_queue()
             return
-        path = self.pending.pop(0)
-        job = engine.Job(url="", out_dir=os.path.dirname(path), video_path=path)
+        kind, v = self.pending.pop(0)
+        self.show_queue()
+        if kind == "url":
+            job = engine.Job(url=v, out_dir=self.cfg["out_dir"])
+            self.local_job = self.auto_job = False
+            self.run_worker(lambda cancel: self.work_new(job, cancel), "영상 정보를 확인하고 있어요…")
+            return
+        job = engine.Job(url="", out_dir=os.path.dirname(v), video_path=v)
         self.local_job = True
         self.auto_job = False
-        self.run_worker(lambda cancel: self.work_file(job, cancel), elide(os.path.basename(path), 46))
+        self.run_worker(lambda cancel: self.work_file(job, cancel), elide(os.path.basename(v), 46))
 
     def on_focus(self, _e=None):
         """링크를 복사해 두고 앱을 누르면 저절로 들어가게 (칸이 비어 있을 때만)."""
@@ -582,9 +610,22 @@ class App:
 
     # ---------- 작업
     def start(self):
-        if self.busy:
-            return
         url = self.url.get().strip()
+        urls = list(dict.fromkeys(URL_RE.findall(url)))
+        if self.busy or len(urls) > 1:          # 만드는 중이거나 링크 여러 개 → 차례로
+            if engine.is_media_file(url.strip('"')):
+                self.url.delete(0, "end")
+                self.add_files([url.strip('"')])
+                return
+            if not urls:
+                return
+            n = self.add_urls(urls)
+            self.url.delete(0, "end")
+            if self.busy:
+                self.show_queue(f" (방금 {n}개 넣음)" if n else " (이미 넣은 링크예요)")
+            else:
+                self.next_file()
+            return
         if engine.is_media_file(url.strip('"')):
             self.url.delete(0, "end")
             self.add_files([url.strip('"')])
@@ -605,7 +646,7 @@ class App:
         self.busy = True
         self.cancel = threading.Event()
         self.started_at = time.time()
-        self.go_btn.configure(state="disabled", text="만드는 중…")
+        self.go_btn.configure(text="만드는 중… (링크를 넣고 누르면 다음 차례로)")
         self.cancel_btn.configure(state="normal")
         self.show_progress_card()
         self.p_title.configure(text=title)
@@ -835,7 +876,7 @@ class App:
         self.bar.set(1)
         self.set_steps("done")
         what = "한국어 자막" if job.translated else "원문 자막"
-        left = f"\n다음 영상 {len(self.pending)}개 이어서 만들게요" if self.pending else ""
+        left = f"\n다음 차례 {len(self.pending)}개 이어서 만들게요" if self.pending else ""
         if job.warn and any(l.ko for l in job.lines) and not job.translated:
             n = sum(1 for l in job.lines if not (l.ko or "").strip())
             self.set_progress_text(f"⚠ 자막은 만들었지만 번역이 중간에 멈췄어요 — 뒤쪽 {n}줄은 원문 그대로예요.\n"
@@ -845,7 +886,7 @@ class App:
                                    f"목록에서 [번역] 을 누르면 남은 줄만 다시 해요.{left}", C["warn"])
         else:
             self.set_progress_text(f"✔ {what} 완성 ({len(job.lines)}줄, {el}초 걸림){left}", C["ok"])
-        if job.url:
+        if job.url and self.url.get().strip() == job.url:
             self.url.delete(0, "end")
         if self.cfg["auto_open"] and not self.pending:      # 여러 개면 다 끝난 뒤에 직접 고르게
             self.play(job.video_path)
@@ -910,13 +951,14 @@ class App:
     def on_error(self, msg):
         if msg == "취소했어요." and self.pending:
             self.pending.clear()
-            msg += " (기다리던 영상도 모두 뺐어요)"
+            self.show_queue()
+            msg += " (기다리던 차례도 모두 뺐어요)"
         self.set_progress_text("✖ " + msg, C["bad"])
 
     def on_finished(self, _):
         self.busy = False
         self.cancel = None
-        self.go_btn.configure(state="normal", text="자막 만들기")
+        self.go_btn.configure(text="자막 만들기")
         self.cancel_btn.configure(state="disabled")
         if self.pending:            # 앞 영상이 실패해도 다음 영상은 계속
             self.root.after(1500, self.next_file)
