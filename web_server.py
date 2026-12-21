@@ -295,7 +295,7 @@ class WebSubServer:
             job.status, job.message = status, message
         for sess in job.parts.values():
             sess.cancel.set()
-            if sess.status == "capturing":
+            if sess.status in ("capturing", "heard"):
                 sess.status = "cancelled"
                 sess.cleanup()
 
@@ -396,6 +396,9 @@ class WebSubServer:
             job.status, job.message = "error", str(e) or e.__class__.__name__
         finally:
             for sess in job.parts.values():
+                # 토막 세션이 'heard' 로 남으면 is_idle 이 영영 False → 자동 업데이트·확장 새로 고침이 막혔음
+                if sess.status not in ("ready", "error", "cancelled"):
+                    sess.status = "ready" if job.status == "ready" else "cancelled"
                 sess.cleanup()
 
     def handle_auto(self, method, path, query, body):
