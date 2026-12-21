@@ -53,10 +53,6 @@ JOBS_DIR = DATA_DIR / "jobs"
 ERROR_LOG = DATA_DIR / "errors.txt"
 
 DEFAULT_CONFIG = {
-    "deepl_key": "",
-    "claude_key": "",
-    "translator": "local",     # local = 내 컴퓨터(Hy-MT3, 무료), sub = Claude 내 구독(Claude Code), claude = API 키, deepl
-    "translator_v2": False,    # 한 번만: 예전 설정(Claude 구독 등)을 내 컴퓨터 번역으로 바꿨는지
     "out_dir": r"D:\Videos\자막영상" if os.path.isdir("D:\\") else str(Path.home() / "Videos" / "자막영상"),
     "srt_mode": "ko",          # ko = 한국어만, both = 한국어 + 일본어 원문
     "auto_open": True,
@@ -108,11 +104,8 @@ def load_config():
     for k in DEFAULT_CONFIG:
         if k in data:
             cfg[k] = data[k]
-    if not cfg.get("translator_v2"):
-        # 2026-12-21: 기본 번역을 '내 컴퓨터(무료·한도 없음)' 로 — Claude 구독 없이도 쓰게. 설정에서 다시 고를 수 있음
-        cfg["translator"], cfg["translator_v2"] = "local", True
-        if data:
-            save_json(CONFIG_PATH, cfg)
+    if data and any(k not in DEFAULT_CONFIG for k in data):     # 예전 번역 설정(Claude·DeepL 키 등)은 지움
+        save_json(CONFIG_PATH, cfg)
     return cfg
 
 
@@ -385,8 +378,6 @@ class App:
         sbtn = dict(height=24, font=f(11), fg_color=C["btn"], hover_color=C["btn_h"])
         ctk.CTkButton(drow, text="열기", width=44, command=self.open_out_dir, **sbtn).pack(side="right")
         ctk.CTkButton(drow, text="바꾸기", width=54, command=self.choose_out_dir, **sbtn).pack(side="right", padx=(0, 4))
-        self.key_hint = ctk.CTkLabel(card, text="", font=f(11), text_color=C["warn"], anchor="w", justify="left")
-        self.key_hint.pack(fill="x", padx=16, pady=(0, 10))
 
         # 진행
         self.prog_card = ctk.CTkFrame(r, fg_color=C["card"], corner_radius=12)
@@ -427,7 +418,6 @@ class App:
             r.dnd_bind("<<Drop>>", self.on_drop)
 
         _use_app_icon(r)
-        self.refresh_key_hint()
         self.refresh_drive()
         self.refresh_list()
 
@@ -539,19 +529,6 @@ class App:
             self._last_auto = m.group(0)
             self.url.insert(0, m.group(0))
 
-    def refresh_key_hint(self):
-        if self.has_translator():
-            self.key_hint.configure(text="")
-            self.key_hint.pack_configure(pady=(0, 4))
-        else:
-            if self.cfg["translator"] == "sub":
-                msg = "⚠ Claude Code 를 찾지 못해서 지금은 일본어 자막만 만들어요. ⚙ 설정에서 번역 방법을 바꿀 수 있어요."
-            else:
-                name = "Claude API" if self.cfg["translator"] == "claude" else "DeepL"
-                msg = f"⚠ {name} 키가 없어서 지금은 일본어 자막만 만들어요. ⚙ 설정에서 키를 넣으면 한국어로 번역해요."
-            self.key_hint.configure(text=msg)
-            self.key_hint.pack_configure(pady=(0, 10))
-
     # ---------- 저장 위치
     def drive_label(self, letter):
         return f"{letter} 드라이브 · {fmt_size(drive_free(letter))} 남음"
@@ -597,26 +574,11 @@ class App:
         except Exception:
             log_error("open_out_dir")
 
-    def has_translator(self):
-        if self.cfg["translator"] == "local":
-            return True             # 처음 번역할 때 모델을 받는다
-        if self.cfg["translator"] == "sub":
-            return bool(engine.find_claude_cli())
-        if self.cfg["translator"] == "claude":
-            return bool(self.cfg["claude_key"].strip() or os.environ.get("ANTHROPIC_API_KEY"))
-        return bool(self.cfg["deepl_key"].strip())
-
-    def translator(self):
-        if not self.has_translator():
-            return None
-        if self.cfg["translator"] == "local":
-            import local_mt
-            return local_mt.LocalTranslator()
-        if self.cfg["translator"] == "sub":
-            return engine.ClaudeSubTranslator()
-        if self.cfg["translator"] == "claude":
-            return engine.ClaudeTranslator(self.cfg["claude_key"])
-        return engine.DeepLTranslator(self.cfg["deepl_key"].strip())
+    @staticmethod
+    def translator():
+        """번역은 이 컴퓨터에서 (Hy-MT3 7B · 무료 · 한도 없음). 처음 번역할 때 모델을 받는다."""
+        import local_mt
+        return local_mt.LocalTranslator()
 
     # ---------- 작업
     def start(self):
@@ -770,9 +732,6 @@ class App:
         idx = STEP_ORDER.index(current) if current in STEP_ORDER else (len(STEP_ORDER) if current == "done" else -1)
         for i, k in enumerate(STEP_ORDER):
             lb = self.step_lbl[k]
-            if k == "translate" and not self.has_translator() and current != "translate":
-                lb.configure(text="번역 (키 없음)", fg_color=C["bg"], text_color=C["line"], width=100)
-                continue
             name = STAGES[k][0]
             if self.local_job:      # 내 영상: 받을 게 없음
                 name = {"audio": "소리 꺼내기", "video": "자막 저장"}.get(k, name)
@@ -963,7 +922,6 @@ class App:
             ctk.CTkLabel(self.list, text="아직 만든 자막이 없어요.\n영상 주소를 붙여 넣거나, 영상 파일을 이 창에 끌어다 놓아 보세요.",
                          font=f(12), text_color=C["sub"]).pack(pady=30)
             return
-        has_key = self.has_translator()
         for h in items[:50]:
             row = ctk.CTkFrame(self.list, fg_color="transparent")
             row.pack(fill="x", padx=4, pady=4)
@@ -993,7 +951,7 @@ class App:
                 if not h.get("partial") and h.get("translated"):
                     ctk.CTkButton(row, text="고치기", width=52, command=lambda it=h: self.open_editor(it),
                                   **bkw).pack(side="right", padx=(4, 0))
-                if not h.get("partial") and h.get("missing") and has_key:     # 빠진 줄만 다시 번역
+                if not h.get("partial") and h.get("missing"):     # 빠진 줄만 다시 번역
                     ctk.CTkButton(row, text="번역", width=48, fg_color=C["accent"], hover_color=C["accent_h"],
                                   height=30, font=f(11),
                                   command=lambda it=h: self.translate_web(it)).pack(side="right", padx=(4, 0))
@@ -1014,7 +972,7 @@ class App:
             if h.get("translated") and (JOBS_DIR / f"{h['id']}.json").exists():
                 ctk.CTkButton(row, text="고치기", width=52, command=lambda it=h: self.open_editor(it),
                               **bkw).pack(side="right", padx=(4, 0))
-            if not h.get("translated") and has_key:
+            if not h.get("translated"):
                 ctk.CTkButton(row, text="번역", width=48, fg_color=C["accent"], hover_color=C["accent_h"],
                               height=30, font=f(11),
                               command=lambda it=h: self.translate_item(it)).pack(side="right", padx=(4, 0))
@@ -1114,8 +1072,6 @@ class App:
         self.set_steps("done")
         if not d["left"]:
             self.set_progress_text("✔ 빠진 줄을 모두 한국어로 채웠어요. 페이지를 새로 고침하면 반영돼요.", C["ok"])
-        elif d["reasons"].get("refusal"):
-            self.set_progress_text(f"{d['left']}줄은 Claude 가 번역을 거절해서 원문 그대로 남았어요.", C["warn"])
         else:
             self.set_progress_text(f"{d['left']}줄은 아직 번역이 안 됐어요. 잠시 뒤 [번역] 을 다시 눌러 주세요.", C["warn"])
 
@@ -1190,7 +1146,7 @@ class App:
         f = self.f
         w = self.set_win = ctk.CTkToplevel(self.root, fg_color=C["bg"])
         w.title("설정")
-        w.geometry("600x560")
+        w.geometry("560x500")
         w.transient(self.root)
         w.after(100, w.focus)
 
@@ -1199,83 +1155,41 @@ class App:
                 fill="x", padx=20, pady=(16, 4))
 
         section("번역")
-        tr_names = {"내 컴퓨터 (무료)": "local", "Claude (내 구독)": "sub", "Claude API 키": "claude", "DeepL": "deepl"}
-        tr_var = ctk.StringVar(value=next(k for k, v in tr_names.items() if v == self.cfg["translator"]))
-        keys = {"local": "", "sub": "", "claude": self.cfg["claude_key"], "deepl": self.cfg["deepl_key"]}
-        keyless = ("local", "sub")
-        cur = {"v": self.cfg["translator"]}
+        ctk.CTkLabel(w, text="이 컴퓨터 그래픽카드로 번역해요 (Hy-MT3 7B · 무료 · 한도 없음 · 인터넷 필요 없음).\n"
+                             "처음 번역할 때 한 번 약 6GB 를 받아요. 미리 받아 두려면 [미리 받기] 를 누르세요.",
+                     font=f(11), text_color=C["sub"], anchor="w", justify="left").pack(fill="x", padx=22)
         krow = ctk.CTkFrame(w, fg_color="transparent")
-        key = ctk.CTkEntry(krow, height=34, font=f(12), show="•", fg_color=C["card"], border_color=C["line"])
-        key_status = ctk.CTkLabel(w, text="", font=f(11), text_color=C["sub"], anchor="w", justify="left")
-        helps = {
-            "local": ("", "이 컴퓨터 그래픽카드로 번역해요 (Hy-MT3 7B · 무료 · 한도 없음 · 인터넷 필요 없음).\n"
-                          "처음 한 번 약 6GB 를 받아요 · [확인] 을 누르면 받고 한 줄 시험 번역해요."),
-            "sub": ("", "지금 쓰는 Claude 구독으로 번역해요 (Sonnet 5.5, 추가 결제 없음).\n"
-                        "Claude 사용량 한도를 같이 써요 · [확인] 을 누르면 한 줄 시험 번역해요."),
-            "claude": ("Claude API 키 (sk-ant-…)",
-                       "platform.claude.com → API Keys 에서 만든 키를 붙여 넣으세요.\n"
-                       "쓴 만큼 결제 · 영상 1시간 번역에 약 0.3달러 (Sonnet 5.5)"),
-            "deepl": ("DeepL API 키 (xxxxxxxx-…:fx)",
-                      "deepl.com → 계정 → API 키 에서 복사해 붙여 넣으세요 (무료: 한 달 50만 자)"),
-        }
+        krow.pack(fill="x", padx=20, pady=(6, 0))
+        key_status = ctk.CTkLabel(krow, text="", font=f(11), text_color=C["sub"], anchor="w", justify="left")
 
-        def show_key(which, first=False):
-            if not first and cur["v"] not in keyless:
-                keys[cur["v"]] = key.get().strip()
-            key.configure(state="normal")
-            cur["v"] = which
-            key.delete(0, "end")
-            if keys[which]:
-                key.insert(0, keys[which])
-            key.configure(placeholder_text=helps[which][0] or " ")
-            if which in keyless:
-                key.pack_forget()
-            elif not key.winfo_manager():
-                key.pack(side="left", fill="x", expand=True, before=check_btn)
-            key_status.configure(text=helps[which][1], text_color=C["sub"])
-
-        ctk.CTkSegmentedButton(w, values=list(tr_names), variable=tr_var, font=f(12),
-                               selected_color=C["accent"], selected_hover_color=C["accent_h"],
-                               command=lambda v: show_key(tr_names[v])).pack(anchor="w", padx=20, pady=(0, 8))
-        krow.pack(fill="x", padx=20)
-        key.pack(side="left", fill="x", expand=True)
-
-        def check_key():
-            k = key.get().strip()
-            which = cur["v"]
-            if not k and which not in keyless:
-                key_status.configure(text="키를 먼저 넣어 주세요.", text_color=C["warn"])
-                return
+        def check_local():
             key_status.configure(text="확인 중…", text_color=C["sub"])
+            check_btn.configure(state="disabled")
 
             def run():
-                try:
-                    if which == "local":
-                        import local_mt
+                import local_mt
 
-                        def prog(_st, _p, m):
-                            w.after(0, lambda: key_status.configure(text=m, text_color=C["sub"]))
-                        name = local_mt.LocalTranslator().check(prog)
-                        msg = (f"✔ 돼요. {name}", C["ok"])
-                    elif which == "sub":
-                        name = engine.ClaudeSubTranslator().check()
-                        msg = (f"✔ 돼요. {name} 로 번역해요.", C["ok"])
-                    elif which == "claude":
-                        name = engine.ClaudeTranslator(k).check()
-                        msg = (f"✔ 키가 맞아요. {name} 로 번역해요.", C["ok"])
-                    else:
-                        used, limit = engine.DeepLTranslator(k).usage()
-                        msg = (f"✔ 키가 맞아요. 이번 달 {used:,} / {limit:,}자 사용", C["ok"])
+                def prog(_st, _p, m):
+                    w.after(0, lambda: key_status.configure(text=m, text_color=C["sub"]))
+                try:
+                    msg = (f"✔ 돼요. {local_mt.LocalTranslator().check(prog)}", C["ok"])
                 except Exception as e:      # noqa: BLE001
                     msg = (f"✖ {e}", C["bad"])
-                w.after(0, lambda: key_status.configure(text=msg[0], text_color=msg[1]))
+
+                def done():
+                    if w.winfo_exists():
+                        key_status.configure(text=msg[0], text_color=msg[1])
+                        check_btn.configure(state="normal")
+                w.after(0, done)
             threading.Thread(target=run, daemon=True).start()
 
-        check_btn = ctk.CTkButton(krow, text="확인", width=60, height=34, font=f(12), fg_color=C["btn"],
-                                  hover_color=C["btn_h"], command=check_key)
-        check_btn.pack(side="left", padx=(8, 0))
-        key_status.pack(fill="x", padx=22, pady=(4, 0))
-        show_key(cur["v"], first=True)
+        import local_mt
+        check_btn = ctk.CTkButton(krow, text="시험 번역" if local_mt.installed() else "미리 받기", width=80, height=30,
+                                  font=f(12), fg_color=C["btn"], hover_color=C["btn_h"], command=check_local)
+        check_btn.pack(side="left")
+        key_status.pack(side="left", fill="x", expand=True, padx=(10, 0))
+        if local_mt.installed():
+            key_status.configure(text="✔ 번역 모델 받아 둠")
 
         section("저장 폴더")
         drow = ctk.CTkFrame(w, fg_color="transparent")
@@ -1304,12 +1218,9 @@ class App:
                         fg_color=C["accent"]).pack(anchor="w", padx=24, pady=3)
 
         def save():
-            if cur["v"] not in keyless:
-                keys[cur["v"]] = key.get().strip()
-            self.cfg.update(deepl_key=keys["deepl"], claude_key=keys["claude"], translator=cur["v"], out_dir=out_dir["v"], srt_mode=mode.get(),
+            self.cfg.update(out_dir=out_dir["v"], srt_mode=mode.get(),
                             auto_open=bool(auto.get()))
             save_json(CONFIG_PATH, self.cfg)
-            self.refresh_key_hint()
             self.refresh_drive()
             self.refresh_list()
             w.destroy()

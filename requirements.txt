@@ -5,6 +5,5 @@ numpy
 imageio-ffmpeg
 yt-dlp[default]
 deno
-anthropic>=0.75
 nvidia-cublas-cu12
 nvidia-cudnn-cu12>=9,<10

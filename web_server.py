@@ -57,9 +57,6 @@ def missing_warn(tr):
     n = getattr(tr, "failed", 0)
     if not n:
         return ""
-    why = getattr(tr, "fail_reasons", {})
-    if why.get("refusal"):
-        return f"{n}줄은 Claude 가 번역을 거절해서 원문 그대로 남았어요"
     return f"{n}줄은 번역이 안 돼서 원문 그대로 남았어요. 목록에서 [번역] 을 누르면 그 줄만 다시 해요"
 
 
@@ -168,7 +165,7 @@ class Session:
 
 
 class WebSubServer:
-    """get_translator(): DeepL 번역기 또는 None. get_srt_mode(): 'ko' | 'both'.
+    """get_translator(): 번역기(내 컴퓨터 번역) 또는 None. get_srt_mode(): 'ko' | 'both'.
     notify(kind, data): 앱 화면에 알리기 (다른 스레드에서 불림)."""
 
     def __init__(self, store_dir, get_translator, get_srt_mode, notify=None):

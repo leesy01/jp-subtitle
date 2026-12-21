@@ -110,24 +110,16 @@ $s.IconLocation = Join-Path $Here 'icon.ico'
 $s.Save()
 Say " [4/5] 바탕화면에 '자막 메이커' 바로가기를 만들었어요" Green
 
-# ---------- 5. Claude Code
+# ---------- 5. 번역 모델 (내 컴퓨터로 번역 · 무료 · 한도 없음)
 Say ''
-$Claude = Join-Path $env:USERPROFILE '.local\bin\claude.exe'
-if (-not (Test-Path $Claude)) {
-    Say ' [5/5] 번역은 기본으로 내 컴퓨터 그래픽카드로 해요 (무료, 한도 없음).' Yellow
-    Say '       Claude 유료 구독이 있고 Claude 로 번역하고 싶을 때만 Y, 아니면 N'
-    $a = if ($Test) { 'N' } else { Read-Host '  Claude Code 를 설치할까요? (Y/N)' }
-    if ($a -match '^[yYㅛ]') {
-        powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://claude.ai/install.ps1 | iex"
-        if (-not (Test-Path $Claude)) { Say ' Claude Code 설치에 실패했어요. 이 창을 캡처해서 보내 주세요.' Red }
-    }
-}
-if (Test-Path $Claude) {
-    Say ' [5/5] Claude Code 확인. 이제 Claude 계정으로 로그인할게요.' Green
-    Say '       새 창이 열리면 질문은 Enter 로 넘기고, 브라우저에서 내 Claude 계정으로 로그인하세요.'
-    Say '       로그인이 끝나면 그 창에 /exit 를 입력해 닫아 주세요. (이미 로그인했으면 그냥 /exit)'
-    Wait-Key ' 준비되면 Enter'
-    if (-not $Test) { Start-Process $Claude -WorkingDirectory $env:USERPROFILE }
+Say ' [5/5] 한국어 번역 모델을 받을게요 (약 6GB, 처음 한 번만).' Yellow
+Say '       인터넷에 따라 5~20분 걸려요. 실패해도 괜찮아요 — 처음 번역할 때 이어서 받아요.'
+if (-not $Test) {
+    Push-Location $Here
+    & $Py -c "import local_mt; local_mt.install(lambda s, p, m: print('\r       ' + m + '   ', end='', flush=True)); print()"
+    $ok = $LASTEXITCODE -eq 0
+    Pop-Location
+    if ($ok) { Say ' [5/5] 번역 모델 준비 끝' Green } else { Say ' [5/5] 번역 모델을 다 받지 못했어요. 처음 번역할 때 이어서 받아요.' Yellow }
 }
 
 Say ''

@@ -3,7 +3,7 @@
 - 처음 쓸 때 번역 프로그램(llama.cpp, 약 0.8GB)과 모델(약 5.1GB)을 %LOCALAPPDATA%\\JPSubtitle\\local-mt 에 받는다.
 - 번역할 때만 번역 서버를 띄우고, 끝나면 끈다 (그래픽카드 메모리를 받아쓰기·게임에 돌려줌).
 - 한 줄씩 번역한다 (2026-12-21 비교: 앞 줄을 맥락으로 줘도 나아지지 않음). 4줄을 동시에.
-비교 결과 (같은 493줄 블라인드 채점): Claude 4.43 · Hy-MT3 7B 4.28 · 1줄 0.16초 (2시간 영상 3~4분).
+2026-12-21 비교 (같은 493줄 블라인드 채점): Claude 4.43 · Hy-MT3 7B 4.28 · 1줄 0.16초 (2시간 영상 3~4분).
 """
 import json
 import os
@@ -197,10 +197,10 @@ class LocalTranslator:
         return f"Hy-MT3 7B · 시험 번역: {out}"
 
     def _content(self, text, mem):
-        if mem is not None:     # 사용자가 용어집에 정한 이름이 이 줄에 있으면 같이 알려 줌
+        if mem is not None:     # 용어집 이름이 이 줄에 있으면 같이 알려 줌 (사용자가 정한 것 먼저)
             try:
                 terms, _fixes = mem.hints(text)
-                pairs = [f"{a} translates to {b}" for a, b, user in terms if user and a in text][:10]
+                pairs = [f"{a} translates to {b}" for a, b, _user in terms if a in text][:10]
             except Exception:       # noqa: BLE001
                 pairs = []
             if pairs:
@@ -213,6 +213,16 @@ class LocalTranslator:
         if not todo:
             return
         mem = engine.memory()
+        if mem is not None:         # [고치기]에서 고친 줄과 똑같은 줄은 고친 대로
+            with mem.lock:
+                fixed = {x["ja"]: x["ko"] for x in mem.fixes}
+            for j in list(todo):
+                ko = fixed.get(lines[j].ja.strip())
+                if ko:
+                    lines[j].ko = ko
+                    todo.remove(j)
+            if not todo:
+                return
         with _LOCK:
             install(progress, cancel)
             if progress:

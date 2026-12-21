@@ -1,5 +1,5 @@
 """자막 고치기 창 · 용어집 창.
-고친 줄은 자막 파일에 바로 반영하고, 번역 기억(engine.memory)에 남겨 다음 번역 때 비슷한 줄에 참고로 보낸다.
+고친 줄은 자막 파일에 바로 반영하고, 번역 기억(engine.memory)에 남겨 다음 번역 때 똑같은 줄은 고친 대로 쓴다.
 용어집에 정한 표기는 그 일본어가 나오면 꼭 그 표기로 번역한다."""
 import time
 import tkinter as tk
@@ -54,7 +54,7 @@ class EditorWindow(_Win):
                      text_color=C["sub"]).pack(side="left", pady=(4, 0))
         ctk.CTkButton(top, text="📖 용어집", width=84, height=30, font=f(12), fg_color=C["btn"],
                       hover_color=C["btn_h"], command=open_glossary).pack(side="right")
-        ctk.CTkLabel(w, text="이상한 번역을 고쳐 [저장]을 누르면 자막에 바로 반영되고, 다음 번역부터 비슷한 줄을 이렇게 옮겨요.\n"
+        ctk.CTkLabel(w, text="이상한 번역을 고쳐 [저장]을 누르면 자막에 바로 반영되고, 다음 번역부터 똑같은 줄은 고친 대로 옮겨요.\n"
                             "이름 표기를 정하려면 [용어집]에 넣어 주세요 (예: ほしこ → 호시코).",
                      font=f(11), text_color=C["sub"], justify="left", anchor="w").pack(fill="x", padx=18)
 
@@ -175,7 +175,7 @@ class EditorWindow(_Win):
 
 
 class GlossaryWindow(_Win):
-    """용어집: 사용자가 정한 표기(꼭 지킴) + 번역하면서 배운 표기(참고). 고치면 사용자가 정한 표기가 된다."""
+    """용어집: 사용자가 정한 표기 + 예전 번역에서 모은 표기. 고치면 사용자가 정한 표기가 된다."""
 
     def __init__(self, parent, C, font):
         w = self._make(parent, C, font, "용어집", "640x640")
@@ -187,8 +187,8 @@ class GlossaryWindow(_Win):
         ctk.CTkLabel(top, text="📖 용어집", font=f(17, True), text_color=C["fg"]).pack(side="left")
         self.count = ctk.CTkLabel(top, text="", font=f(11), text_color=C["sub"])
         self.count.pack(side="left", padx=8, pady=(4, 0))
-        ctk.CTkLabel(w, text="번역할 때 이름·작품 이름 표기를 영상마다 자동으로 배워요 (회색).\n"
-                            "직접 넣거나 고친 표기(파란색)는 그 말이 나오면 꼭 그대로 번역해요. 지우려면 한국어를 비우고 Enter.",
+        ctk.CTkLabel(w, text="이름·작품 이름을 어떻게 옮길지 정해 두면, 그 말이 나올 때 그 표기로 번역해요.\n"
+                            "회색은 예전에 자동으로 모은 표기, 파란색은 직접 정한 표기예요. 지우려면 한국어를 비우고 Enter.",
                      font=f(11), text_color=C["sub"], justify="left", anchor="w").pack(fill="x", padx=18)
         add = ctk.CTkFrame(w, fg_color=C["card"], corner_radius=10)
         add.pack(fill="x", padx=16, pady=(8, 4))
