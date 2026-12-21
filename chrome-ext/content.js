@@ -92,6 +92,13 @@
         this.raf = requestAnimationFrame(loop);
       };
       v.addEventListener("play", () => { if (!this.raf) this.raf = requestAnimationFrame(loop); });
+      // 영상을 한 번 재생하면, 게임 등 다른 창을 눌러도 계속 재생되게 (일부 사이트는 창을 벗어나면 일부러 멈춘다).
+      // page.js 가 이 표시를 보고 '창이 가려짐/초점 잃음' 신호를 사이트에 안 보낸다. 사이트별로 확장을 꺼 두면 안 함.
+      const keep = () => {
+        if (v.duration >= MIN_DUR && v.offsetWidth >= MIN_W) document.documentElement.dataset.jpsubKeep = "1";
+      };
+      v.addEventListener("playing", keep);
+      if (!v.paused) keep();                 // 확장이 붙기 전에 이미 재생 중이던 영상
       const onMeta = () => this.loadSubs();
       v.addEventListener("loadedmetadata", onMeta);
       v.addEventListener("durationchange", onMeta);
@@ -191,9 +198,7 @@
     }
 
     applyCues(lines, mode) {
-      // 자막을 띄운 영상은 다른 창(게임 등)을 눌러도 계속 재생되게: 일부 사이트는 창을 벗어나면 일부러 멈춘다
-      // (page.js 가 이 표시를 보고 '창이 가려짐/초점 잃음' 신호를 사이트에 안 보냄)
-      document.documentElement.dataset.jpsubKeep = "1";
+      document.documentElement.dataset.jpsubKeep = "1";     // 자막 띄운 영상도 계속 재생 (위 playing 과 같은 까닭)
       this.lines = lines.slice().sort((a, b) => a.s - b.s);
       this.mode = mode;
       this.capKey = null;
