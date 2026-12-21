@@ -682,7 +682,8 @@ CLAUDE_SYSTEM = """당신은 일본어 영상의 한국어 자막 번역가입�
 번호가 붙은 일본어 자막 줄을 받으면 각 줄을 자연스러운 한국어 자막으로 옮깁니다.
 
 규칙:
-- 줄 수와 번호를 그대로 유지합니다. 줄을 합치거나 나누지 않습니다. 한 줄의 말이 다음 줄로 이어져도 그 줄에 해당하는 부분만 옮깁니다.
+- 줄 수와 번호를 그대로 유지합니다. 줄을 합치거나 나누지 않습니다. 한 줄의 말이 다음 줄로 이어져도 그 줄에 해당하는 부분만 옮깁니다. 한 줄에 두 사람의 말이 섞여 있어도 나누지 말고 그 줄 안에서 함께 옮깁니다.
+- 답의 각 줄 head 에는 그 번호 일본어 줄의 처음 다섯 글자를 그대로 적습니다 (번호가 밀리지 않았는지 확인용).
 - 자막답게 짧고 읽기 쉽게, 실제 한국 사람이 말하는 구어체로 씁니다. 직역투("~라고 하는 것입니다")는 피합니다.
 - 화자의 말투를 살립니다: 존댓말·반말, 격식, 감정, 말버릇. 같은 사람의 말투는 앞뒤 줄과 일관되게 유지합니다.
 - 인물·지명·작품 이름은 한국에서 통용되는 표기를 쓰고, 한 번 정한 표기는 계속 같게 씁니다.
@@ -698,6 +699,13 @@ CLAUDE_SYSTEM = """당신은 일본어 영상의 한국어 자막 번역가입�
 TERMS_SCHEMA = {"type": "array", "items": {
     "type": "object", "properties": {"ja": {"type": "string"}, "ko": {"type": "string"}},
     "required": ["ja", "ko"], "additionalProperties": False}}
+LINES_SCHEMA = {"type": "object", "properties": {
+    "lines": {"type": "array", "items": {
+        "type": "object", "properties": {"n": {"type": "integer"}, "head": {"type": "string"},
+                                         "ko": {"type": "string"}},
+        "required": ["n", "head", "ko"], "additionalProperties": False}},
+    "terms": TERMS_SCHEMA},
+    "required": ["lines"], "additionalProperties": False}
 
 
 class Memory:
@@ -805,8 +813,43 @@ class Memory:
         return terms, fixes
 
 
+SCAN_SYSTEM = """당신은 일본어 영상의 한국어 자막 번역을 준비하는 감수자입니다.
+영상 전체의 일본어 받아쓰기(음성 인식이라 잘못 들은 말이 섞여 있음)를 읽고, 번역가가 참고할 메모를 만듭니다.
+- summary: 어떤 영상인지(장르·상황), 등장인물과 관계, 누가 누구에게 존댓말/반말을 쓰는지, 말버릇·캐릭터 말투를 한국어 3~6문장으로.
+- terms: 고유명사(사람 이름·별명, 지명, 작품·게임·기술·상품·회사 이름)를 받아쓰기에 적힌 그대로의 일본어와 자연스러운 한국어 표기로. 일반 단어는 넣지 않습니다.
+- misheard: 받아쓰기가 잘못 들은 것이 거의 확실한 말을, 적힌 그대로(heard)와 원래 말로 보이는 일본어(meant)로. 앞뒤 맥락으로 확신할 수 있는 것만 넣고, 애매하면 넣지 않습니다."""
+
+SCAN_SCHEMA = {"type": "object", "properties": {
+    "summary": {"type": "string"},
+    "terms": TERMS_SCHEMA,
+    "misheard": {"type": "array", "items": {
+        "type": "object", "properties": {"heard": {"type": "string"}, "meant": {"type": "string"}},
+        "required": ["heard", "meant"], "additionalProperties": False}}},
+    "required": ["summary", "terms", "misheard"], "additionalProperties": False}
+
 MEMORY_PATH = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "JPSubtitle", "memory.json")
 _memory = None
+
+
+_HEAD_DROP = re.compile(r"[\s、。，,.!?！？…・「」『』（）()〜~ー\-]")
+
+
+def head_ok(head, ja):
+    """답이 적은 원문 앞 글자가 그 줄의 앞부분과 맞는지 (조금 달라도 앞 2글자가 줄 앞 8글자 안에 있으면 맞다고 봄)."""
+    h = _HEAD_DROP.sub("", str(head or ""))
+    j = _HEAD_DROP.sub("", ja or "")
+    if not h or not j:
+        return True             # 적지 않았거나 군말뿐인 줄 → 확인 못 함, 믿는다
+    return h[:2] in j[:8] or j[:2] in h[:8]
+
+
+def copy_of(tr):
+    """번역기 사본 (동시에 따로 부를 때 카운터·상태가 섞이지 않게)."""
+    import copy
+    w = copy.copy(tr)
+    w.tokens_in = w.tokens_out = 0
+    w.last_fail = ""
+    return w
 
 
 def memory():
@@ -864,23 +907,15 @@ class ClaudeTranslator:
         except Exception as e:      # noqa: BLE001
             raise self._error(e) from None
 
-    def _ask(self, prompt, ids):
-        schema = {
-            "type": "object",
-            "properties": {"lines": {"type": "array", "items": {
-                "type": "object",
-                "properties": {"n": {"type": "integer"}, "ko": {"type": "string"}},
-                "required": ["n", "ko"], "additionalProperties": False}},
-                "terms": TERMS_SCHEMA},
-            "required": ["lines"], "additionalProperties": False,
-        }
+    def _call(self, prompt, schema, system=None):
+        """요청 하나 → JSON dict, 실패하면 None (self.last_fail = refusal|format)."""
         try:
             r = self.client.beta.messages.create(
                 model=CLAUDE_MODEL,
                 max_tokens=16000,
                 betas=["server-side-fallback-2026-07-01"],
                 fallbacks="default",                       # 드물게 거절되면 서버가 다른 모델로 이어서
-                system=CLAUDE_SYSTEM,
+                system=system or CLAUDE_SYSTEM,
                 output_config={"effort": "medium", "format": {"type": "json_schema", "schema": schema}},
                 messages=[{"role": "user", "content": prompt}],
             )
@@ -890,16 +925,37 @@ class ClaudeTranslator:
         self.tokens_out += r.usage.output_tokens or 0
         if r.stop_reason == "refusal":
             self.last_fail = "refusal"
-            return {}
+            return None
         text = next((b.text for b in r.content if b.type == "text"), "")
         try:
             data = json.loads(text)
         except ValueError:
             self.last_fail = "format"
-            return {}
+            return None
         self.last_fail = ""
+        return data if isinstance(data, dict) else None
+
+    def _ask(self, prompt, ids, src=None):
+        """src: 번호 → 일본어 줄. 주면 답의 head(원문 앞 글자)가 그 번호 줄과 맞는지 보고, 안 맞는 줄은 버린다
+        (한 줄을 둘로 나눠 옮기면서 뒤 번호가 한 칸씩 밀리는 일 방지 → 버린 줄은 다시 묻는다)."""
+        data = self._call(prompt, LINES_SCHEMA)
+        self.last_shift = 0
+        if data is None:
+            return {}
         self.last_terms = data.get("terms") or []
-        return {int(x["n"]): x["ko"].strip() for x in data.get("lines", []) if int(x["n"]) in ids}
+        out = {}
+        for x in data.get("lines", []):
+            try:
+                n = int(x["n"])
+                if n not in ids:
+                    continue
+                if src and not head_ok(x.get("head", ""), src.get(n, "")):
+                    self.last_shift += 1
+                    continue
+                out[n] = str(x["ko"]).strip()
+            except (KeyError, TypeError, ValueError):
+                pass
+        return out
 
     FIRST_BATCH = 8     # 첫 묶음은 작게 → 번역 도중 바로 볼 때 첫 한국어 자막이 몇 초 만에 나옴
 
@@ -919,15 +975,36 @@ class ClaudeTranslator:
                     progress("translate", min(1.0, (a + 10) / len(todo)), lines[todo[min(a + 9, len(todo) - 1)]].ko)
             return
         n = len(lines)
-        k = 1 if n < 2 * self.SECTION_MIN else min(self.PARALLEL, n // self.SECTION_MIN)
+        s0 = 0
+        self.brief = None
+        if n >= self.SCAN_MIN and os.environ.get("JPSUB_SCAN", "") != "off":
+            # 영상 전체를 먼저 훑어 개요·이름 표기·잘못 들은 말을 정리 → 모든 묶음에 같이 보낸다.
+            # 훑는 동안 첫 묶음은 바로 옮겨서 번역 중에 보는 사람이 기다리지 않게
+            th = threading.Thread(target=self._scan, args=(lines,), daemon=True)
+            th.start()
+            s0 = min(n, self.FIRST_BATCH)
+            self._translate_batch(lines, list(range(0, s0)))
+            if progress:
+                progress("translate", s0 / n, lines[s0 - 1].ko)
+            while th.is_alive():
+                if cancel and cancel.is_set():
+                    raise Cancelled()
+                th.join(0.5)
+            ti, to = getattr(self, "scan_tokens", (0, 0))
+            self.tokens_in += ti
+            self.tokens_out += to
+            if s0 >= n:
+                return
+        m = n - s0
+        k = 1 if m < 2 * self.SECTION_MIN else min(self.PARALLEL, m // self.SECTION_MIN)
         if k <= 1:
-            self._translate_range(lines, 0, n, progress and (lambda end: progress(
-                "translate", min(1.0, end / n), lines[end - 1].ko)), cancel)
+            self._translate_range(lines, s0, n, progress and (lambda end: progress(
+                "translate", min(1.0, end / n), lines[end - 1].ko)), cancel, first=(s0 == 0))
             return
         # 긴 영상은 k 덩어리로 나눠 동시에 (148분 1355줄: 차례로 5.2분). 덩어리마다 앞에서부터 차례로 옮기므로
         # 말투·호칭은 덩어리 안에서 이어지고, 맨 앞 덩어리는 예전처럼 처음부터 채워져 번역 중에도 바로 볼 수 있다
         import copy
-        bounds = [round(n * q / k) for q in range(k + 1)]
+        bounds = [s0 + round(m * q / k) for q in range(k + 1)]
         lock = threading.Lock()
         stop = threading.Event()
         done = [0] * k
@@ -951,9 +1028,9 @@ class ClaudeTranslator:
                 with lock:
                     done[q] = end - a
                     if progress:
-                        progress("translate", min(1.0, sum(done) / n), lines[end - 1].ko)
+                        progress("translate", min(1.0, (s0 + sum(done)) / n), lines[end - 1].ko)
             try:
-                workers[q]._translate_range(lines, a, b, prog, _Either, first=(q == 0))
+                workers[q]._translate_range(lines, a, b, prog, _Either, first=(q == 0 and s0 == 0))
             except BaseException as e:      # noqa: BLE001
                 errors.append(e)
                 stop.set()
@@ -974,6 +1051,37 @@ class ClaudeTranslator:
         real = [e for e in errors if not isinstance(e, Cancelled)]
         if real:
             raise real[0]
+
+    SCAN_MIN = 40       # 이보다 줄이 많으면 번역 전에 영상 전체를 훑는다
+    SCAN_CHARS = 60000  # 훑을 때 보내는 최대 글자 수 (넘으면 고르게 골라서)
+
+    def _scan(self, lines):
+        """영상 전체 받아쓰기 → self.brief = {summary, terms[(ja,ko)], misheard[(heard,meant)]}. 실패해도 번역은 계속."""
+        try:
+            texts = [l.ja for l in lines]
+            total = sum(len(t) + 1 for t in texts)
+            if total > self.SCAN_CHARS:
+                step = total / self.SCAN_CHARS
+                texts = [texts[int(i * step)] for i in range(int(len(texts) / step))]
+            full = "\n".join(l.ja for l in lines)
+            w = copy_of(self)
+            data = w._call("영상 전체 받아쓰기:\n" + "\n".join(texts), SCAN_SCHEMA, SCAN_SYSTEM)
+            self.scan_tokens = (w.tokens_in, w.tokens_out)
+            if not data:
+                return
+            terms = [(str(x.get("ja", "")).strip(), str(x.get("ko", "")).strip()) for x in data.get("terms") or []]
+            terms = [(a, b) for a, b in terms if a and b and a in full]
+            mis = [(str(x.get("heard", "")).strip(), str(x.get("meant", "")).strip()) for x in data.get("misheard") or []]
+            mis = [(a, b) for a, b in mis if a and b and a != b and a in full]
+            self.brief = {"summary": str(data.get("summary") or "").strip()[:800], "terms": terms[:200],
+                          "misheard": mis[:100]}
+            mem = memory()
+            if mem is not None and terms:
+                mem.learn_terms([{"ja": a, "ko": b} for a, b in terms if a not in dict(mis)], full)
+        except TranslateError:
+            pass
+        except Exception:       # noqa: BLE001
+            pass
 
     PARALLEL = 3        # 동시에 옮기는 덩어리 수 (claude -p 3개)
     SECTION_MIN = 120   # 덩어리 하나가 이보다 짧아지게는 안 나눔 (줄). 240줄 미만은 예전처럼 하나로
@@ -1007,8 +1115,23 @@ class ClaudeTranslator:
         after = range(end, min(n, end + self.CONTEXT_AFTER))
         mem = memory()
         here = "\n".join(lines[j].ja for j in batch)
+        near = "\n".join(lines[j].ja for j in [*before, *batch, *after])
+        brief = getattr(self, "brief", None)
+        if brief:               # 영상 전체를 훑은 메모: 개요는 늘, 표기·잘못 들은 말은 이번 줄에 나온 것만
+            if brief["summary"]:
+                parts.insert(0, "영상 개요 (참고용):\n" + brief["summary"])
+            bt = [(a, b) for a, b in brief["terms"] if a in near]
+            if bt:
+                parts.append("이 영상의 이름 표기 (그대로 맞추세요):\n" + "\n".join(f"{a} → {b}" for a, b in bt[:40]))
+            bm = [(a, b) for a, b in brief["misheard"] if a in near]
+            if bm:
+                parts.append("받아쓰기가 잘못 들은 것으로 보이는 말 (원래 말로 읽고 번역하세요):\n" +
+                             "\n".join(f"{a} → {b}" for a, b in bm[:30]))
         if mem is not None:     # 지난 영상들에서 배운 표기 · 사용자가 고친 번역 (이번 대사와 관련된 것만)
-            terms, fixes = mem.hints("\n".join(lines[j].ja for j in [*before, *batch, *after]))
+            terms, fixes = mem.hints(near)
+            if brief:
+                have = {a for a, _ in brief["terms"]}
+                terms = [t for t in terms if t[2] or t[0] not in have]
             fixed = [(a, b) for a, b, u in terms if u]
             seen = [(a, b) for a, b, u in terms if not u]
             if fixed:
@@ -1025,15 +1148,22 @@ class ClaudeTranslator:
         parts.append(f"{batch[0] + 1}번부터 {batch[-1] + 1}번까지 {len(batch)}줄을 모두 번역하세요.")
         ids = {j + 1 for j in batch}
         self.last_terms = []
-        got = self._ask("\n\n".join(parts), ids)
+        src = {j + 1: lines[j].ja for j in batch}
+        got = self._ask("\n\n".join(parts), ids, src)
+        if self.last_shift >= 3:                        # 번호가 밀렸음 → 묶음을 한 번 더 (맞는 줄은 살림)
+            again = self._ask("\n\n".join(parts), ids, src)
+            if len(again) > len(got):
+                got = again
         if mem is not None and self.last_terms:
             mem.learn_terms(self.last_terms, here)
         missing = ids - set(got)
-        if missing and len(missing) < len(ids):       # 몇 줄 빠졌으면 그 줄만 다시
+        if missing and len(missing) < len(ids):       # 몇 줄 빠졌으면 그 줄만 다시 (앞 줄 맥락과 함께)
+            ctx = [j for j in range(max(0, min(missing) - 1 - 4), max(missing)) if j + 1 not in missing]
+            head = ("앞뒤 줄 (참고용, 번역하지 마세요):\n" + "\n".join(lines[j].ja for j in ctx[-8:]) + "\n\n") if ctx else ""
             retry = "\n".join(f"{j}. {lines[j - 1].ja}" for j in sorted(missing))
-            got.update(self._ask("번역할 줄:\n" + retry, missing))
+            got.update(self._ask(head + "번역할 줄:\n" + retry, missing, src))
         elif missing and self.last_fail != "refusal":  # 통째로 실패 → 한 번 더, 그래도 안 되면 반씩
-            got = self._ask("\n\n".join(parts), ids)
+            got = self._ask("\n\n".join(parts), ids, src)
             if not got and len(batch) > 5 and depth < 2 and self.last_fail != "refusal":
                 h = len(batch) // 2
                 self._translate_batch(lines, batch[:h], depth + 1)
@@ -1079,16 +1209,12 @@ class ClaudeSubTranslator(ClaudeTranslator):
             raise TranslateError("Claude 가 답하지 않았어요.")
         return "Claude Sonnet 5.5 (내 구독)"
 
-    def _ask(self, prompt, ids):
+    def _call(self, prompt, schema, system=None):
         if not self.cli:
             raise TranslateError("Claude Code 를 찾지 못했어요. Claude Code 가 설치돼 있어야 해요.")
-        schema = {"type": "object", "properties": {"lines": {"type": "array", "items": {
-            "type": "object", "properties": {"n": {"type": "integer"}, "ko": {"type": "string"}},
-            "required": ["n", "ko"], "additionalProperties": False}}, "terms": TERMS_SCHEMA},
-            "required": ["lines"], "additionalProperties": False}
         cmd = [self.cli, "-p", "--model", CLAUDE_MODEL, "--output-format", "json", "--tools", "",
                "--no-session-persistence", "--strict-mcp-config", "--setting-sources", "",
-               "--system-prompt", CLAUDE_SYSTEM, "--json-schema", json.dumps(schema)]
+               "--system-prompt", system or CLAUDE_SYSTEM, "--json-schema", json.dumps(schema)]
         try:
             r = subprocess.run(cmd, input=prompt.encode("utf-8"), capture_output=True, timeout=300,
                                cwd=self.cwd, creationflags=CREATE_NO_WINDOW)
@@ -1123,10 +1249,9 @@ class ClaudeSubTranslator(ClaudeTranslator):
                 data = None
         if not isinstance(data, dict):
             self.last_fail = "refusal" if d.get("stop_reason") == "refusal" else "format"
-            return {}
+            return None
         self.last_fail = ""
-        self.last_terms = data.get("terms") or []
-        return {int(x["n"]): str(x["ko"]).strip() for x in data.get("lines", []) if int(x["n"]) in ids}
+        return data
 
 
 # ---------------------------------------------------------------- 자막 파일
