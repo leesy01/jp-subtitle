@@ -328,7 +328,8 @@
       this.sid = r.id;
       this.mainDur = v.duration;
       this.state = "listening";
-      this.startedAt = Date.now();
+      this.startedAt = this.farAt = Date.now();
+      this.farT = 0;
       // 사이트가 "창을 벗어남 / 탭 가려짐"을 몰라서 영상을 안 멈추게 (page.js)
       document.documentElement.dataset.jpsubListening = "1";
       // 영상 대신 탭 소리를 끈다 — 소리 꺼진 영상은 크롬·사이트가 뒤에서 멈추기도 해서
@@ -530,6 +531,8 @@
       // 사이트가 끝 시각에서 영상을 멈춰 두는 경우 (다시 틀어도 바로 멈춤)
       if (still > 15000 && v.paused && this.auto.last && this.pos > this.auto.seg[0] + (this.auto.seg[1] - this.auto.seg[0]) * 0.5) {
         this.finish();
+      } else if (still > 15000 && !this.auto.last && this.pos >= this.auto.seg[1]) {
+        this.finish();                    // 맡은 구간은 다 들었고 겹쳐 듣는 몇 초에서 막힘
       } else if (still > 60000) {
         if (this.auto.final) this.finish();
         else this.fail("듣기가 멈춤");
@@ -785,7 +788,11 @@
         if (this.auto) { this.checkStuck(); if (this.state !== "listening") return true; }
         const v = this.v, d = this.mainDur || v.duration || 1;
         // 사이트가 끝 시각에서 자꾸 멈춰 세움 (영상 파일은 조금 더 남았지만 다 들은 것)
-        if (!this.auto && v.paused && (this.resumes || []).length >= 8 && v.currentTime > d * 0.95) { this.finish(); return true; }
+        // (멈춘 횟수로는 못 잼: 가려진 탭은 크롬이 타이머를 1초에 한 번으로 늦춘다)
+        if (!this.auto) {
+          if (v.currentTime > (this.farT || 0) + 0.5 || this.inAd()) { this.farT = v.currentTime; this.farAt = Date.now(); }
+          else if (v.paused && v.currentTime > d * 0.95 && Date.now() - this.farAt > 15000) { this.finish(); return true; }
+        }
         const left = (d - v.currentTime) / (v.playbackRate || 1);
         const hint = "";
         this.ui({

@@ -8,6 +8,7 @@
 """
 import json
 import os
+import re
 import socket
 import subprocess
 import threading
@@ -284,6 +285,14 @@ def running():
     return _pool["srv"] is not None and _pool["srv"].alive()
 
 
+_LEFT = re.compile(r"[ぁ-ゖァ-ヺ一-鿿]")
+
+
+def _left(out):
+    """번역에 남은 일본어·한자 글자 수 ('생각합니다의で', '위치づけ되게' 처럼 섞여 나올 때가 있음)."""
+    return len(_LEFT.findall(out))
+
+
 def _room(text):
     """번역 길이 한도 (토큰). 자막 줄은 보통 50자 안팎이라 160 이면 넉넉하고, 아주 긴 줄도 잘리지 않게 늘림.
     한 줄 문맥이 512 라서 지시문·용어집과 합쳐 넘치지 않게 400 까지."""
@@ -384,6 +393,13 @@ class LocalTranslator:
                 for attempt in range(2):
                     try:
                         out = _clean(srv.ask(self._content(text, mem), max_tokens=_room(text)))
+                        for temp in (0.7, 0.9, 1.1):        # 일본어가 섞여 나왔으면 다시 (가장 덜 섞인 것으로)
+                            if not out or not _left(out):
+                                break
+                            new = _clean(srv.ask(self._content(text, mem), max_tokens=_room(text),
+                                                 temperature=temp, top_p=0.9))
+                            if new and _left(new) < _left(out):
+                                out = new
                         break
                     except Exception:       # noqa: BLE001
                         if not srv.alive():
