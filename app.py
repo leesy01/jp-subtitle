@@ -265,6 +265,15 @@ def open_in_chrome(url):
     return True
 
 
+def keep_awake(on):
+    """만드는 동안 화면이 꺼지거나 절전에 들어가지 않게 (부른 스레드가 살아 있는 동안).
+    화면이 꺼지면 크롬이 모든 창을 '안 보임'으로 쳐서 영상을 불러오지 않아, 자리를 비우면 나눠 듣기가 실패했다."""
+    try:
+        ctypes.windll.kernel32.SetThreadExecutionState(ctypes.c_uint(0x80000003 if on else 0x80000000))
+    except Exception:       # noqa: BLE001
+        pass
+
+
 def is_youtube(url):
     return bool(re.search(r"(^|\.)(youtube\.com|youtu\.be)/", re.sub(r"^https?://", "", url)))
 
@@ -653,6 +662,7 @@ class App:
 
         def run():
             try:
+                keep_awake(True)
                 fn(cancel)
             except engine.Cancelled:
                 self.q.put(("error", "취소했어요."))
@@ -662,6 +672,7 @@ class App:
                 log_error("worker")
                 self.q.put(("error", str(e) or e.__class__.__name__))
             finally:
+                keep_awake(False)
                 self.q.put(("finished", None))
         threading.Thread(target=run, daemon=True).start()
 

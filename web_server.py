@@ -86,6 +86,9 @@ class AutoJob:
         self.message = ""
         self.nlines = 0
         self.translated = False
+        self.notes = []             # 토막을 다시 연 까닭 (timing.txt 에 적음)
+        self.early_ko = {}          # 듣는 동안 미리 번역한 줄: 원문 → 한국어
+        self.early_tr = False       # 미리 번역은 한 번만
         self.cancel = threading.Event()
         self.created = self.touched = time.time()
 
@@ -107,15 +110,17 @@ class AutoJob:
 
 
 class Session:
-    def __init__(self, key, title, url, duration, rate, sample_rate):
+    def __init__(self, key, title, url, duration, rate, sample_rate, plain=False):
         self.id = uuid.uuid4().hex[:12]
         self.key, self.title, self.url = key, title, url
         self.duration = float(duration or 0)
         self.rate = float(rate or 1)
+        self.plain = bool(plain)        # 음높이 보정 없이 빨리 튼 소리 → 샘플레이트만 바꿔 읽으면 원래 소리
         self.sample_rate = int(sample_rate or 48000)
         fd, self.pcm_path = tempfile.mkstemp(prefix="jpsub_", suffix=".s16")
         os.close(fd)
         self.samples = 0
+        self.sent_end = 0
         self.pairs = []                 # (샘플 번호, 영상 시간)
         self.status = "capturing"       # capturing → asr → translate → ready / error / cancelled
         self.progress = 0.0
@@ -129,10 +134,17 @@ class Session:
         self.early_done = 0
         self.early_lines = []
         self.early_failed = False
+        self.early_why = ""
+        self.silent = False             # 끝까지 아무 소리도 없었음
         self.lang = None
 
-    def add(self, pcm_bytes, pairs):
+    def add(self, pcm_bytes, pairs, end=None):
+        """end: 이 조각까지 보낸 샘플 수. 답을 못 받아 같은 조각을 다시 보냈으면 두 번 넣지 않는다."""
         with self.lock:
+            if end is not None:
+                if end <= self.sent_end:
+                    return
+                self.sent_end = end
             with open(self.pcm_path, "ab") as f:
                 f.write(pcm_bytes)
             self.samples += len(pcm_bytes) // 2
@@ -157,11 +169,43 @@ class Session:
         rate = float(dv[ok].sum() / ds[ok].sum()) if ok.any() else 1.0
         return min(4.0, max(0.5, rate))
 
+    def rate_runs(self, a, b):
+        """들은 소리 [a, b) 샘플을 배속이 같은 토막으로: [(시작, 끝, 배속)].
+        플레이어가 도중에 배속을 되돌리기도 해서 1초마다 재고, 멈춤·건너뛰기로 못 잰 곳은 앞 배속을 잇는다."""
+        with self.lock:
+            pairs = np.array(self.pairs, dtype=np.float64)
+        sr = self.sample_rate
+        if len(pairs) < 2 or b - a < sr:
+            return [(a, b, self.rate)]
+        edges = np.arange(a, b + 1, sr, dtype=np.float64)
+        r = np.diff(np.interp(edges, pairs[:, 0], pairs[:, 1]))
+        snap = np.where(np.abs(r - self.rate) < 0.2 * self.rate, self.rate, np.round(r * 4) / 4)
+        snap[(r < 0.4) | (r > 4.2)] = np.nan
+        ok = snap[~np.isnan(snap)]
+        cur = float(np.median(ok[:5])) if len(ok) else self.rate
+        runs = []
+        for i in range(len(snap)):
+            near = snap[max(0, i - 2):i + 3]
+            near = near[~np.isnan(near)]
+            if len(near) and not np.isnan(snap[i]):
+                cur = float(np.sort(near)[len(near) // 2])
+            s, e = int(edges[i]), int(edges[i + 1]) if i < len(snap) - 1 else b
+            if runs and runs[-1][2] == cur:
+                runs[-1] = (runs[-1][0], e, cur)
+            else:
+                runs.append((s, e, cur))
+        return runs
+
     def cleanup(self):
         try:
             os.remove(self.pcm_path)
         except OSError:
             pass
+
+
+class _Http(ThreadingHTTPServer):
+    request_queue_size = 128        # 기본 5 → 탭 15개가 매초 소리를 보내면 넘쳐서 연결이 거부될 수 있음
+    daemon_threads = True
 
 
 class WebSubServer:
@@ -226,35 +270,53 @@ class WebSubServer:
         return title if re.search(r"[\u3040-\u30ff\u4e00-\u9fff]", title) and \
             not re.search(r"[\uac00-\ud7a3]", title) else ""
 
+    @classmethod
+    def read_plain(cls, sess, start, end=None):
+        """음높이 보정 없이 들은 소리 [start, end) → 원래 속도 16kHz 소리와, 그 소리의 초 → 들은 샘플 번호 함수."""
+        with sess.lock:
+            end = sess.samples if end is None else min(end, sess.samples)
+        out, ts, ss, t = [], [0.0], [float(start)], 0.0
+        for a, b, rate in sess.rate_runs(start, end):
+            x = cls.read_pcm(sess, a, b, rate)
+            out.append(x)
+            t += len(x) / engine.SAMPLE_RATE
+            ts.append(t)
+            ss.append(float(b))
+        audio = np.concatenate(out) if out else np.zeros(0, np.float32)
+        return audio, lambda sec: float(np.interp(sec, ts, ss))
+
     @staticmethod
-    def read_pcm(sess, start, end=None):
-        """들은 소리 [start, end) 샘플 → 16kHz float32 (배속 되돌리기 없이: 나눠 듣기는 1배속)."""
+    def read_pcm(sess, start, end=None, rate=1.0):
+        """들은 소리 [start, end) 샘플 → 16kHz float32. rate: 음높이 보정 없이 이 배속으로 들은 소리면 되돌린다."""
         with sess.lock:
             with open(sess.pcm_path, "rb") as f:
                 f.seek(start * 2)
                 data = f.read() if end is None else f.read((end - start) * 2)
         if len(data) < 2:
             return np.zeros(0, np.float32)
-        cmd = [engine.FFMPEG, "-v", "error", "-f", "s16le", "-ar", str(sess.sample_rate), "-ac", "1", "-i", "-",
+        cmd = [engine.FFMPEG, "-v", "error", "-f", "s16le", "-ar", str(round(sess.sample_rate / rate)), "-ac", "1", "-i", "-",
                "-ac", "1", "-ar", str(engine.SAMPLE_RATE), "-f", "f32le", "-"]
         raw = subprocess.run(cmd, input=data[:len(data) // 2 * 2], capture_output=True, check=True,
                              creationflags=engine.CREATE_NO_WINDOW).stdout
         return np.frombuffer(raw, np.float32)
 
-    EARLY_CHUNK = 240.0     # 듣는 동안 이만큼(초) 모일 때마다 앞부분을 미리 받아씀
+    EARLY_CHUNK = 150.0     # 듣는 동안 영상 시간으로 이만큼(초) 모일 때마다 앞부분을 미리 받아씀 (크면 다 듣고 나서 남는 게 많음)
     EARLY_SEARCH = 60.0     # 자르는 곳: 조각 끝 이만큼 안에서 가장 조용한 곳
 
     def _early_loop(self):
-        """나눠 듣기 토막들이 소리를 보내는 동안, 4분씩 모이면 그 앞부분을 미리 받아쓴다.
+        """나눠 듣기 토막들이 소리를 보내는 동안, EARLY_CHUNK 씩 모이면 그 앞부분을 미리 받아쓴다.
         (예전엔 다 듣고 나서 한꺼번에: 148분 영상이 듣기 15분 뒤 받아쓰기 7분 더) → 다 들으면 남은 꼬리만."""
-        used = False
+        used = busy = False
         while True:
-            time.sleep(3)
+            time.sleep(0.05 if busy else 2)     # 밀려 있으면 쉬지 않고 바로 다음 조각
+            busy = False
             todo = [s for s in list(self.sessions.values())
                     if s.job is not None and s.status == "capturing" and not s.cancel.is_set()
-                    and not s.early_failed and abs(s.job_rate() - 1.0) < 0.15
-                    and (s.samples - s.early_done) / s.sample_rate >= self.EARLY_CHUNK + 5]
+                    and not s.early_failed and (s.plain or abs(s.job_rate() - 1.0) < 0.15)
+                    and (s.samples - s.early_done) / s.sample_rate * s.job_rate() >= self.EARLY_CHUNK + 5]
             if not todo:
+                if used and self._early_translate():
+                    continue
                 if used and self.is_idle() and engine.ASR_LOCK.acquire(blocking=False):
                     try:
                         engine.unload_model()        # 나눠 듣기가 취소돼 받아쓰기 없이 끝난 경우 그래픽카드 메모리 돌려줌
@@ -268,18 +330,54 @@ class WebSubServer:
             try:
                 if sess.status != "capturing":
                     continue
-                used = True
+                used = busy = True
+                before = sess.early_done
                 self._early_piece(sess)
-            except Exception:       # noqa: BLE001 — 미리 받아쓰기가 실패해도 다 듣고 나서 하면 됨
+                if sess.early_done <= before:       # 앞으로 못 나감 → 같은 조각만 되풀이하지 않게
+                    sess.early_failed = True
+            except Exception as e:  # noqa: BLE001 — 미리 받아쓰기가 실패해도 다 듣고 나서 하면 됨
                 sess.early_done, sess.early_lines = 0, []
                 sess.early_failed = True
+                sess.early_why = e.__class__.__name__
             finally:
                 engine.ASR_LOCK.release()
+
+    EARLY_TR_MIN = 150      # 미리 번역할 만큼 쌓인 줄 수 (적으면 모델 바꿔 올리는 시간이 더 듦)
+
+    def _early_translate(self):
+        """받아쓰기가 밀리지 않고 한가할 때, 지금까지 받아쓴 줄을 미리 번역해 둔다.
+        8GB 그래픽카드엔 받아쓰기·번역 모델이 같이 못 올라가서, 작업마다 한 번만 바꿔 올린다.
+        한 줄씩 따로 번역하는 모델이라 미리 해도 결과가 나빠지지 않는다. 실패해도 나중에 하면 됨."""
+        job = next((j for j in list(self.jobs.values()) if j.status == "listening" and not j.early_tr
+                    and not j.cancel.is_set() and 0.5 <= j.listen_progress() <= 0.8), None)
+        if job is None:
+            return False
+        lines = [engine.Line(l.start, l.end, l.ja) for s in list(job.parts.values()) for l in s.early_lines]
+        if len(lines) < self.EARLY_TR_MIN:
+            return False
+        tr = self.get_translator()
+        if tr is None or not getattr(tr, "ready", lambda: True)():      # 모델을 아직 안 받았으면 나중에 (안내가 보이게)
+            job.early_tr = True
+            return False
+        if not engine.ASR_LOCK.acquire(timeout=1):
+            return False
+        job.early_tr = True
+        try:
+            engine.unload_model()
+            tr.title = job.title
+            tr.translate(lines, None, job.cancel)
+        except Exception:           # noqa: BLE001
+            pass
+        finally:
+            engine.ASR_LOCK.release()
+        job.early_ko = {l.ja.strip(): l.ko for l in lines if (l.ko or "").strip()}
+        return True
 
     def _early_piece(self, sess):
         sr = sess.sample_rate
         a = sess.early_done
-        audio = self.read_pcm(sess, a, a + int((self.EARLY_CHUNK + 5) * sr))
+        audio, to_sample = self.read_plain(sess, a, a + int((self.EARLY_CHUNK + 5) / sess.job_rate() * sr)) \
+            if sess.plain else (self.read_pcm(sess, a, a + int((self.EARLY_CHUNK + 5) * sr)), lambda t: a + t * sr)
         n = len(audio) // 1600
         if n < 10:
             return
@@ -291,17 +389,18 @@ class WebSubServer:
         if sess.lang is None:
             sess.lang = engine.detect_lang(engine.get_model(), clip)
         lines = engine.transcribe(clip, hint=self.hint(sess), cancel=sess.cancel, lang=sess.lang)
-        off = a / sr
-        sess.early_lines += [engine.Line(l.start + off, l.end + off, l.ja) for l in lines]
-        sess.early_done = a + int(cut * sr)
+        sess.early_lines += [engine.Line(to_sample(l.start) / sr, to_sample(l.end) / sr, l.ja) for l in lines]
+        sess.early_done = int(to_sample(cut))
 
     def listen_to_lines(self, sess, prog):
         """들은 소리 → 받아쓰기 → 영상 시간 기준 줄. ASR_LOCK 안에서 부른다."""
         pairs = np.array(sess.pairs, dtype=np.float64)
         if len(pairs) < 2:
+            if sess.job:            # 사이트가 통째로 건너뛰는 구간 (시작 전 대기 화면 등) → 그 토막만 비움
+                return []
             raise RuntimeError("들은 소리가 너무 짧아요.")
         rate = sess.job_rate()
-        stretch = rate > 1.15
+        stretch = rate > 1.15 and not sess.plain
         # 원래 속도로 되돌려 16kHz 로 (2배속 그대로 일치율 90% → 되돌리면 95%)
         af = []
         if stretch:
@@ -312,7 +411,15 @@ class WebSubServer:
             af.append(f"atempo={1.0 / r:.5f}")
         factor = rate if stretch else 1.0     # 늘린 소리 1초 = 들은 소리 1/rate 초
         hint = self.hint(sess)
-        if sess.early_done and not stretch:
+        if sess.plain:
+            # 줄 시간은 '들은 소리' 기준 초로 맞춰 둔다 (앞부분 = 미리 받아쓴 것도 같은 기준)
+            sr = sess.sample_rate
+            rest, to_sample = self.read_plain(sess, sess.early_done)
+            more = engine.transcribe(rest, hint=hint, progress=prog, cancel=sess.cancel, lang=sess.lang) \
+                if len(rest) >= engine.SAMPLE_RATE // 2 else []
+            lines = list(sess.early_lines) + \
+                [engine.Line(to_sample(l.start) / sr, to_sample(l.end) / sr, l.ja) for l in more]
+        elif sess.early_done and not stretch:
             # 듣는 동안 앞부분은 이미 받아씀 → 남은 뒷부분만
             off = sess.early_done / sess.sample_rate
             rest = self.read_pcm(sess, sess.early_done)
@@ -330,10 +437,13 @@ class WebSubServer:
             audio = np.frombuffer(raw, np.float32)
             lines = engine.transcribe(audio, hint=hint, progress=prog, cancel=sess.cancel)
 
-        # 소리 시간 → 영상 시간
+        # 소리 시간 → 영상 시간. 크롬이 소리를 넘겨줄 때의 재생 위치는 그 소리보다 0.08초쯤 뒤처져 있다
+        # (150분 영상 2배속: 자막이 중앙값 0.16초 일찍 떴음)
+        lag = 0.08 * rate if sess.plain else 0.0
+
         def to_video(t):
             sample = t / factor * sess.sample_rate
-            return float(np.interp(sample, pairs[:, 0], pairs[:, 1]))
+            return float(np.interp(sample, pairs[:, 0], pairs[:, 1])) + lag
         mapped = []
         for l in lines:
             s, e = to_video(l.start), to_video(l.end)
@@ -455,14 +565,48 @@ class WebSubServer:
                 out.append(l)
         return out
 
+    @staticmethod
+    def unheard(job, least=20.0):
+        """못 들은 곳 [(시작, 끝)] (영상 시간). 사이트가 건너뛰었거나 듣기가 끊긴 곳 → 말없이 빠뜨리지 않고 알려 준다."""
+        spans = []
+        for s in job.parts.values():
+            t = [p[1] for p in s.pairs]
+            a = 0
+            for i in range(1, len(t) + 1):
+                if i == len(t) or not -1 < t[i] - t[i - 1] < 5:
+                    spans.append((t[a], t[i - 1]))
+                    a = i
+        gaps, at = [], 0.0
+        for a, b in sorted(spans):
+            if a - at >= least:
+                gaps.append((at, a))
+            at = max(at, b)
+        if job.duration - at >= least:
+            gaps.append((at, job.duration))
+        return gaps
+
+    @classmethod
+    def unheard_msg(cls, job):
+        f = lambda t: f"{int(t) // 3600}:{int(t) // 60 % 60:02d}:{int(t) % 60:02d}"      # noqa: E731
+        g = cls.unheard(job)
+        if not g:
+            return ""
+        return "못 들은 곳: " + ", ".join(f"{f(a)}~{f(b)}" for a, b in g[:4]) + (f" 외 {len(g) - 4}곳" if len(g) > 4 else "") + \
+            " (사이트가 건너뛰는 부분일 수 있어요)"
+
     def log_timing(self, job, t_heard, t_asr0, t_asr1, t_done):
         """어디서 시간이 걸렸는지 timing.txt 에 한 줄 (친구 PC 처럼 느릴 때 원인 찾기용, 제목은 안 적음)."""
         try:
             m = lambda a, b: f"{(b - a) / 60:.1f}분"     # noqa: E731
+            ps = list(job.parts.values())
+            early = 100 * sum(s.early_done for s in ps) / max(1, sum(s.samples for s in ps))
+            rate = sum(s.job_rate() for s in ps) / max(1, len(ps))
+            again = f"  다시 연 토막 {len(job.notes)} ({', '.join(sorted(set(job.notes)))})" if job.notes else ""
+            why = " ".join(sorted({s.early_why for s in ps if s.early_why}))
             with open(self.store_dir.parent / "timing.txt", "a", encoding="utf-8") as f:
-                f.write(f"{time.strftime('%Y-%m-%d %H:%M')}  영상 {job.duration / 60:.0f}분 {len(job.segs)}토막  "
+                f.write(f"{time.strftime('%Y-%m-%d %H:%M')}  영상 {job.duration / 60:.0f}분 {len(job.segs)}토막 {rate:.1f}배속  "
                         f"듣기 {m(job.created, t_heard)}  기다림 {m(t_heard, t_asr0)}  받아쓰기 {m(t_asr0, t_asr1)}"
-                        f"({engine.DEVICE or '?'})  번역 {m(t_asr1, t_done)}  {engine.DEVICE_WHY}\n")
+                        f"({engine.DEVICE or '?'}, 미리 {early:.0f}%{' ' + why if why else ''})  번역 {m(t_asr1, t_done)}(미리 {len(job.early_ko)}줄)  {engine.DEVICE_WHY}{again}\n")
         except Exception:       # noqa: BLE001
             pass
 
@@ -475,6 +619,8 @@ class WebSubServer:
                 t_asr0 = time.time()
                 if job.cancel.is_set():
                     raise engine.Cancelled()
+                if all(s.silent for s in job.parts.values()):
+                    raise RuntimeError("소리가 들리지 않았어요. 이 사이트는 소리를 가져올 수 없는 것 같아요.")
                 job.status, job.progress, job.message = "asr", 0.0, "받아쓰기 준비 중…"
                 n = len(job.segs)
                 try:
@@ -493,6 +639,9 @@ class WebSubServer:
             tr = self.get_translator()
             warn = ""
             if tr is not None:
+                for l in lines:             # 미리 번역해 둔 줄 (원문이 똑같을 때만)
+                    l.ko = job.early_ko.get(l.ja.strip(), "")
+                early_n = sum(1 for l in lines if l.ko)
                 self.save_subs(job, lines, False, partial=True)
                 job.status, job.progress, job.message = "translate", 0.0, "번역 중…"
 
@@ -506,14 +655,17 @@ class WebSubServer:
                     job.message = "번역 중…"
                     self.save_subs(job, lines, False, partial=True)
                 try:
-                    tr.translate(lines, tprog, job.cancel)
+                    if early_n:
+                        tr.translate(lines, tprog, job.cancel, only_missing=True)
+                    else:
+                        tr.translate(lines, tprog, job.cancel)
                     job.translated = True
                     warn = missing_warn(tr)
                 except engine.TranslateError as e:
                     warn = str(e)
             unsaved = self.save_subs(job, lines, job.translated, warn=warn)
             job.nlines = len(lines)
-            job.message = " · ".join(x for x in (warn, unsaved) if x)
+            job.message = " · ".join(x for x in (warn, unsaved, self.unheard_msg(job)) if x)
             job.status, job.progress = "ready", 1.0
             self.log_timing(job, t_heard, t_asr0, t_asr1, time.time())
         except engine.Cancelled:
@@ -552,6 +704,10 @@ class WebSubServer:
             job.segs = [(float(a), float(b)) for a, b in body.get("segs", [])]
             job.status = "listening"
             return {"ok": True}
+        if path == "/auto/note" and method == "POST":
+            if len(job.notes) < 50:
+                job.notes.append(str(body.get("msg") or "?")[:60])
+            return {"ok": True}
         if path == "/auto/fail" and method == "POST":
             if job.status in ("waiting", "probing", "listening"):
                 self.cancel_auto(job, "error", body.get("msg") or "크롬에서 듣지 못했어요.")
@@ -589,7 +745,7 @@ class WebSubServer:
             if body.get("auto") and (not job or job.status != "listening"):
                 return {"error": "no job"}
             sess = Session(body.get("key", ""), body.get("title", ""), body.get("url", ""),
-                           body.get("duration"), body.get("rate"), body.get("sampleRate"))
+                           body.get("duration"), body.get("rate"), body.get("sampleRate"), body.get("plain"))
             self.sessions[sess.id] = sess
             if job:
                 k = int(body.get("part", 0))
@@ -608,7 +764,7 @@ class WebSubServer:
                 return {"ok": False, "error": "no session"}
             if body.get("sr") and not sess.pairs:
                 sess.sample_rate = int(body["sr"])      # 소리를 받아 봐야 샘플레이트를 아는 경우
-            sess.add(base64.b64decode(body.get("pcm", "")), body.get("pairs", []))
+            sess.add(base64.b64decode(body.get("pcm", "")), body.get("pairs", []), body.get("end"))
             if sess.job:
                 sess.job.progress = sess.job.listen_progress()
                 sess.job.touched = time.time()
@@ -619,6 +775,7 @@ class WebSubServer:
             if not sess:
                 return {"ok": False, "error": "no session"}
             if sess.status == "capturing" and sess.job:
+                sess.silent = bool(body.get("silent"))
                 sess.status = "heard"
                 job = sess.job
                 if job.status == "listening" and len(job.segs) and \
@@ -702,7 +859,7 @@ class WebSubServer:
         tries = 20 if os.environ.get("JPSUB_RESTART") else 1
         for i in range(tries):
             try:
-                self.httpd = ThreadingHTTPServer(("127.0.0.1", PORT), H)
+                self.httpd = _Http(("127.0.0.1", PORT), H)
                 break
             except OSError as e:
                 if i == tries - 1:

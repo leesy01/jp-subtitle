@@ -2,7 +2,9 @@
 // 확장 프로그램 쪽에서 대신 보내 준다.
 // + 나눠 듣기: 앱이 주소만 주면 최소화된 창을 열어 영상을 여러 구간으로 나눠 동시에 듣게 한다.
 const BASE = "http://127.0.0.1:47321";
-const MAX_PARTS = 10;        // 1배속이라 여러 토막 (2시간 → 약 12분, 6토막이면 20분). 탭은 1초 간격으로 열어 사이트 부담을 줄임
+const MAX_PARTS = 15;        // 2배속 × 15토막 (2시간 30분 → 듣기 약 5분). 탭은 1초 간격으로 열어 사이트 부담을 줄임
+const PARKS = 6;             // 영상이 안 열려 차례를 기다리게 한 토막을 다시 열어 보는 횟수
+const STUCK_MS = 25000;       // 토막 탭이 이만큼 지나도 듣기를 시작 못 하면 차례를 기다리게
 const RETRY = 1;             // 토막 하나가 실패하면 그 토막만 새 탭으로 한 번 더
 const PART_MIN = 150;       // 구간 하나가 이보다 짧아지게는 안 나눔 (초). 17분 영상은 7토막 → 듣기 약 2분 30초
 
@@ -84,10 +86,10 @@ async function plan(id) {
 }
 
 // 새 탭을 잠깐 앞에 보여 줘야 영상이 시작된다 → 다 열고 몇 초 뒤 창을 최소화
-async function hideSoon(id) {
+async function hideSoon(id) {        // (토막을 여는 중이면 다 열고 나서 내린다)
   await new Promise((r) => setTimeout(r, 3000));
   const j = JOBS[id];
-  if (j) chrome.windows.update(j.windowId, { state: "minimized" }).catch(() => {});
+  if (j && !FILLING.has(id)) chrome.windows.update(j.windowId, { state: "minimized" }).catch(() => {});
 }
 
 async function openPart(id, k) {
@@ -99,24 +101,87 @@ async function openPart(id, k) {
   j.tabs[t.id] = k;                             // 역할 먼저 (위 claim 과 같은 이유)
   await save();
   await chrome.tabs.update(t.id, { muted: true }).catch(() => {});
+  setTimeout(() => checkLive(id, t.id), STUCK_MS);
+}
+
+// 연 지 한참 됐는데 듣기를 시작 못 한 탭 (연결이 꽉 차면 페이지조차 안 열려서 탭 안에서는 알릴 수 없다)
+async function checkLive(id, tabId) {
+  await load();
+  const j = JOBS[id];
+  if (!j || !(tabId in j.tabs) || (j.live || {})[tabId]) return;
+  if (await park(id, tabId)) fill(id);
 }
 
 // 맡은 토막을 못 들은 탭: 한 번은 새 탭으로 그 토막만 다시 (사이트가 동시 재생을 잠깐 막는 경우)
 async function partFailed(id, tabId, msg) {
+  if (await over(id)) return fail(id, null);    // 앱에서 취소했으면 다시 열지 않고 창을 닫는다
+  if (!JOBS[id]) return;
   const j = JOBS[id];
   const part = j.tabs[tabId];
   j.retries = j.retries || {};
   if (part == null || part < 0 || !j.plan || (j.retries[part] || 0) >= RETRY) return fail(id, msg);
   j.retries[part] = (j.retries[part] || 0) + 1;
+  call("POST", "/auto/note", { id, msg });
   delete j.tabs[tabId];
   await save();
-  chrome.tabs.remove(tabId).catch(() => {});
+  const only = !Object.keys(j.tabs).length;     // 하나 남은 탭을 닫으면 창까지 닫힘 → 새 탭을 연 뒤에 닫는다
+  if (!only) chrome.tabs.remove(tabId).catch(() => {});
   await new Promise((r) => setTimeout(r, 5000));
   if (!JOBS[id]) return;
   // 최소화돼 있으면 새 탭 영상이 안 시작되니 잠깐 작게 되살림 (입력은 안 빼앗음)
   await chrome.windows.update(JOBS[id].windowId, { state: "normal", focused: !!JOBS[id].needFocus }).catch(() => {});
   await openPart(id, part);
+  if (only) chrome.tabs.remove(tabId).catch(() => {});
   await hideSoon(id);
+}
+
+// ---------- 사이트가 동시에 주는 만큼만
+// 크롬은 (HTTP/1.1) 사이트 한 곳에 연결을 6개까지만 열고, 사이트가 막기도 한다. 그러면 나머지 탭은 영상이 안 열린다 →
+// 그때 듣고 있던 수를 한도로 삼고, 못 연 토막은 닫아 두었다가 자리가 날 때마다 연다.
+const active = (j) => Object.values(j.tabs).filter((k) => k >= 0).length;
+
+async function park(id, tabId) {
+  const j = JOBS[id];
+  const part = j.tabs[tabId];
+  if (part == null || part < 0 || !j.plan) return false;
+  const live = Object.entries(j.tabs).filter(([t, k]) => +t !== tabId && k >= 0 && (j.live || {})[t]).length;
+  if (!live) return false;                      // 듣고 있는 다른 토막이 없으면 연결 수 문제가 아님 → 더 기다림
+  j.parks = j.parks || {};
+  if ((j.parks[part] || 0) >= PARKS) return false;
+  j.parks[part] = (j.parks[part] || 0) + 1;
+  j.cap = j.cap ? Math.max(live, j.cap - 1) : live;    // 한 번 안 열렸다고 한도를 확 낮추지 않게
+  call("POST", "/auto/note", { id, msg: "동시에 " + live + "개까지만 열림" });
+  (j.waiting = j.waiting || []).push(part);
+  delete j.tabs[tabId];
+  await save();
+  chrome.tabs.remove(tabId).catch(() => {});
+  return true;
+}
+
+const FILLING = new Set();
+async function fill(id) {
+  const room = () => {
+    const j = JOBS[id];
+    return !!(j && j.waiting && j.waiting.length && active(j) < Math.max(1, j.cap || 1));
+  };
+  if (FILLING.has(id) || !room()) return;
+  FILLING.add(id);
+  try {
+    await new Promise((r) => setTimeout(r, 1000));      // 앞 탭이 연결을 놓을 틈
+    // 최소화돼 있으면 새 탭 영상이 안 시작되니 잠깐 되살림 (입력은 안 빼앗음)
+    if (JOBS[id]) await chrome.windows.update(JOBS[id].windowId, { state: "normal", focused: !!JOBS[id].needFocus }).catch(() => {});
+    // 토막들은 비슷한 때 끝난다 → 여는 동안 자리가 더 나면 이어서 열고, 더 열 게 없을 때 창을 내린다
+    do {
+      while (room()) {
+        await openPart(id, JOBS[id].waiting.shift());
+        await new Promise((r) => setTimeout(r, 1000));
+      }
+      await new Promise((r) => setTimeout(r, 4000));
+    } while (room());
+  } finally {
+    FILLING.delete(id);
+  }
+  if (JOBS[id]) { await save(); await hideSoon(id); }
 }
 
 async function fail(id, msg) {
@@ -137,6 +202,7 @@ async function role(tabId) {
   if (part < 0 || !j.plan) return { job: id, phase: "probe" };
   const p = j.plan;
   return { job: id, phase: "part", part, seg: p.segs[part], last: part === p.segs.length - 1,
+    final: ((j.retries || {})[part] || 0) >= RETRY,        // 이미 새 탭으로 다시 해 본 토막 → 또 막히면 들은 데까지만
     duration: p.duration, key: p.key, title: p.title };
 }
 
@@ -197,8 +263,24 @@ chrome.runtime.onMessage.addListener((m, sender, send) => {
         if (all) delete JOBS[id];
         await save();
         if (all) chrome.windows.remove(j.windowId).catch(() => {});
-        else chrome.tabs.remove(tabId).catch(() => {});
+        else {
+          if (!active(j) && j.waiting && j.waiting.length) {     // 마지막 탭을 닫으면 창까지 닫힘 → 먼저 하나 연다
+            await chrome.windows.update(j.windowId, { state: "normal", focused: !!j.needFocus }).catch(() => {});
+            await openPart(id, j.waiting.shift());
+            hideSoon(id);
+          }
+          chrome.tabs.remove(tabId).catch(() => {});
+          fill(id);                         // 자리가 났으니 기다리던 토막을 연다
+        }
       }
+      send({ ok: true });
+    });
+    return true;
+  }
+  if (m && m.type === "autoLive" && tabId != null) {        // 이 토막이 듣기 시작함
+    load().then(async () => {
+      const [, j] = jobOfTab(tabId);
+      if (j) { (j.live = j.live || {})[tabId] = 1; await save(); }
       send({ ok: true });
     });
     return true;
@@ -268,7 +350,19 @@ async function remember() {
 chrome.runtime.onInstalled.addListener(remember);    // 처음 설치 · 새로 고침 · 업데이트
 chrome.runtime.onStartup.addListener(remember);      // 크롬을 켰을 때 (그때 디스크에서 새로 불러옴)
 
+// 앱에서 이미 끝난 작업(취소·실패·앱을 껐다 켬)인데 남아 있는 듣는 창을 닫는다.
+// (예전엔 창이 남고, 그 작업이 '듣는 중'으로 보여 자동 새로 고침도 영영 미뤄졌다)
+async function over(id) {
+  const r = await call("GET", "/auto/status?id=" + id);
+  return !!r && (r.error === "no job" || ["ready", "error", "cancelled"].includes(r.status));
+}
+async function sweep() {
+  await load();
+  for (const id of Object.keys(JOBS)) if (await over(id)) await fail(id, null);
+}
+
 async function checkUpdate() {
+  await sweep();
   const { loadedHash } = await chrome.storage.local.get("loadedHash");
   const r = await call("GET", "/ping?loaded=" + (loadedHash || ""));
   if (!r || !r.ext) return;

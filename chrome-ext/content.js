@@ -5,8 +5,14 @@
   if (window.__jpsubLoaded) return;
   window.__jpsubLoaded = true;
 
-  const RATE = 2;                 // 미리 듣기 배속 (원래 속도로 되돌려 받아쓰면 1배속과 95% 일치)
-  const AUTO_RATE = 1;            // 주소만 넣기(나눠 듣기)는 원래 속도로 — 받아쓰기가 더 정확 (대신 탭을 10개까지)
+  // 미리 듣기 배속. 음높이 보정(preservesPitch)을 끄고 빨리 틀면 테이프 빨리 감기와 같아서, 앱이 그대로 되돌리면
+  // 소리가 거의 안 상한다 (사람 자막 대비 오류: 원본 14.1%, 2배속 보정 끔 15.2%, 보정 켬 20.3%)
+  const RATE = 2;
+  const AUTO_RATE = 2;            // 주소만 넣기(나눠 듣기)
+  const setRate = (v, r) => {
+    if (v.preservesPitch !== false) v.preservesPitch = false;
+    if (v.playbackRate !== r) v.playbackRate = r;
+  };
   const MIN_W = 240, MIN_H = 135; // 이보다 작은 영상(광고·미리보기)엔 안 붙임
   const MIN_DUR = 20;
   const OVERLAP = 6;              // 나눠 들을 때 다음 구간과 겹쳐 듣는 시간 (서버 OVERLAP 과 같게)
@@ -294,11 +300,12 @@
         this.fail("길이를 알 수 없는 영상(라이브 방송 등)이에요.");
         return;
       }
-      this.saved = { muted: v.muted, rate: v.playbackRate || 1, time: v.currentTime };
+      this.saved = { muted: v.muted, rate: v.playbackRate || 1, pitch: v.preservesPitch, time: v.currentTime };
       this.key = videoKey(v);
       this.chunks = [];
       this.chunkLen = 0;
       this.samples = 0;
+      this.sentEnd = 0;
       this.pairs = [];
       this.sending = false;
       this.silentSince = null;
@@ -311,7 +318,7 @@
       }
       const r = await api("POST", "/start", {
         key: this.key, title: document.title || "", url: location.href,
-        duration: v.duration, rate: RATE, sampleRate: this.sr || 0,
+        duration: v.duration, rate: RATE, plain: true, sampleRate: this.sr || 0,
       });
       if (!r || !r.id) {
         this.closeAudio();
@@ -328,7 +335,7 @@
       this.tabMute = await muteTab(true);
       v.muted = !this.tabMute.ok;
       v.currentTime = 0;
-      v.playbackRate = RATE;
+      setRate(v, RATE);
       try {
         await v.play();
       } catch (e) {
@@ -470,8 +477,10 @@
       if (this.auto) {
         const t = this.v.currentTime, [, e] = this.auto.seg, s = this.partFrom();
         // 맡은 구간 밖이면 (광고 뒤 처음으로 돌아감 등) 안 모으고 구간 시작으로
+        if (this.jumped(t)) return;
         if (t < s - 1 || t > e + OVERLAP + 10) { this.seekPart(); return; }
         if (!this.auto.last && t >= e + OVERLAP) { this.finish(); return; }
+        if (t > this.pos + 0.01) { this.pos = t; this.movedAt = Date.now(); }
       }
       if (!(this.tabMute && this.tabMute.ok) && !this.v.muted) this.v.muted = true; // 탭 음소거가 안 될 때만
       const c = new Float32Array(data);
@@ -484,13 +493,51 @@
       if (peak > 0.0005) this.heard = true;
       if (this.chunkLen >= (this.sr || 48000)) this.send(); // 1초마다
       // 플레이어가 배속을 되돌리면 다시
-      const want = this.auto ? AUTO_RATE : RATE;      // 나눠 듣기는 1배속 (예전엔 여기서 2배속으로 되돌려 버렸음)
+      const want = this.auto ? AUTO_RATE : RATE;
+      if (this.v.preservesPitch !== false) this.v.preservesPitch = false;
       if (this.v.playbackRate !== want && !this.rateGaveUp) {
         this.rateFixes = (this.rateFixes || 0) + 1;
         if (this.rateFixes > 20) this.rateGaveUp = true;
-        else this.v.playbackRate = want;
+        else setRate(this.v, want);
       }
       if (this.v.duration && this.v.currentTime >= this.v.duration - 0.25) this.finish();
+    }
+
+    // 듣던 곳(pos)에서 갑자기 앞으로 건너뛰었나? 사이트가 처음에 한 번 옮기는 것(이어 보기 등)이면 되돌리고,
+    // 되돌려도 또 건너뛰면 사이트가 못 보게 하는 곳(시작 전 대기 화면·휴식 시간)이니 받아들인다.
+    // (예전엔 끝없이 되돌리다 그 토막이 안 끝나 작업 전체가 실패하거나, 앞부분을 말없이 빠뜨렸다)
+    jumped(t) {
+      if (t <= this.pos + 5) return false;
+      const now = Date.now();
+      if (now - (this.jumpAt || 0) < 1000) return true;       // 방금 되돌림 → 자리 잡을 틈
+      if (now - (this.jumpAt || 0) > 30000) this.jumps = 0;    // 한참 전 일은 따로 셈
+      if ((this.jumps = (this.jumps || 0) + 1) <= 3) {
+        this.jumpAt = now;
+        try { this.v.currentTime = this.pos; } catch (e) {}
+        return true;
+      }
+      this.jumps = 0;
+      this.movedAt = now;
+      if (t >= this.auto.seg[1]) { this.finish(); return true; }     // 맡은 구간 끝까지 통째로 건너뜀
+      this.pos = t;
+      return false;
+    }
+
+    // 듣기가 한참 제자리면: 살짝 다시 이동 → 그래도면 새 탭으로 → 새 탭도 그러면 들은 데까지만
+    checkStuck() {
+      const v = this.v, still = Date.now() - this.movedAt;
+      if (this.inAd()) { this.movedAt = Date.now(); return; }
+      // 사이트가 끝 시각에서 영상을 멈춰 두는 경우 (다시 틀어도 바로 멈춤)
+      if (still > 15000 && v.paused && this.auto.last && this.pos > this.auto.seg[0] + (this.auto.seg[1] - this.auto.seg[0]) * 0.5) {
+        this.finish();
+      } else if (still > 60000) {
+        if (this.auto.final) this.finish();
+        else this.fail("듣기가 멈춤");
+      } else if (still > 25000 && !this.nudged) {
+        this.nudged = true;
+        try { v.currentTime = this.pos; } catch (e) {}
+        v.play().catch(() => {});
+      } else if (still < 5000) this.nudged = false;
     }
 
     async send(final = false) {
@@ -500,7 +547,15 @@
       this.sending = true;
       const chunks = this.chunks, len = this.chunkLen, pairs = this.pairs;
       this.chunks = []; this.chunkLen = 0; this.pairs = [];
-      const r = await api("POST", "/audio", { id: this.sid, pcm: toInt16Base64(chunks, len), pairs, sr: this.sr });
+      // 잠깐 못 보냈다고 그 토막을 버리지 않게 몇 번 다시 (end 로 앱이 같은 조각을 두 번 넣지 않음)
+      const body = { id: this.sid, pcm: toInt16Base64(chunks, len), pairs, sr: this.sr,
+        end: (this.sentEnd = (this.sentEnd || 0) + len) };
+      let r;
+      for (let k = 0; k < 6; k++) {
+        r = await api("POST", "/audio", body);
+        if (!r || r.error !== "noapp" || this.state === "error") break;
+        await new Promise((s) => setTimeout(s, 500 * (k + 1)));
+      }
       this.sending = false;
       if (r && r.error && this.state === "listening") this.fail("자막 메이커 앱과 연결이 끊겼어요.");
     }
@@ -513,6 +568,7 @@
       delete document.documentElement.dataset.jpsubListening;
       v.pause();
       v.playbackRate = this.saved ? this.saved.rate : 1;
+      v.preservesPitch = !(this.saved && this.saved.pitch === false);
       v.muted = this.saved ? this.saved.muted : false;
       if (this.tabMute && this.tabMute.ok) muteTab("restore", this.tabMute.was);
       this.tabMute = null;
@@ -527,12 +583,12 @@
       await this.send(true);
       this.closeAudio();
       this.restore();
-      if (!this.heard) {
+      if (!this.heard && !this.auto) {       // 나눠 듣기는 조용한 토막도 있을 수 있음 (모두 조용하면 앱이 알려 줌)
         api("POST", "/cancel", { id: this.sid });
         this.fail("소리가 들리지 않았어요. 이 사이트는 소리를 가져올 수 없는 것 같아요.");
         return;
       }
-      await api("POST", "/finish", { id: this.sid });
+      await api("POST", "/finish", { id: this.sid, silent: !this.heard });
       if (this.auto) { msg({ type: "autoPartDone" }); return; }
       this.poll();
     }
@@ -658,7 +714,7 @@
       this.auto = role;
       this.saved = { muted: true, rate: 1, time: 0 };
       this.key = role.key;
-      this.chunks = []; this.chunkLen = 0; this.samples = 0; this.pairs = [];
+      this.chunks = []; this.chunkLen = 0; this.samples = 0; this.sentEnd = 0; this.pairs = [];
       this.sending = false; this.heard = false; this.seeks = [];
       try {
         await this.openAudio();
@@ -668,17 +724,18 @@
       }
       const r = await api("POST", "/start", {
         key: role.key, title: role.title, url: location.href, duration: role.duration,
-        rate: AUTO_RATE, sampleRate: this.sr || 0, auto: role.job, part: role.part,
+        rate: AUTO_RATE, plain: true, sampleRate: this.sr || 0, auto: role.job, part: role.part,
       });
       if (!r || !r.id) { this.closeAudio(); this.fail("자막 메이커 앱에 연결하지 못했어요."); return; }
       this.sid = r.id;
       this.mainDur = role.duration;
       this.state = "listening";
-      this.startedAt = Date.now();
+      this.startedAt = this.movedAt = Date.now();
+      this.pos = this.partFrom();         // 여기까지 들음
       this.tabMute = { ok: false };       // 탭 소리는 확장 프로그램이 이미 꺼 둠 (되돌리지 않음)
       document.documentElement.dataset.jpsubListening = "1";
       v.muted = true;                     // 클릭 없이 재생하려면 영상 소리를 꺼야 함 (소리는 그래도 받아짐)
-      v.playbackRate = AUTO_RATE;
+      setRate(v, AUTO_RATE);
       this.seekPart(true);
       v.play().catch(() => {});
       this.watchSettle();
@@ -713,7 +770,7 @@
       if (!first && this.seeks.length) return;     // 3초에 한 번까지만
       this.seeks.push(now);
       try { this.v.currentTime = this.partFrom(); } catch (e) {}
-      if (this.v.playbackRate !== AUTO_RATE) this.v.playbackRate = AUTO_RATE;
+      setRate(this.v, AUTO_RATE);
     }
 
     // 첫 구간이 아니면 경계보다 조금 앞에서부터 듣는다 (앞 구간과 겹쳐서 문장이 안 잘리게)
@@ -725,7 +782,10 @@
       if (!this.v.isConnected) { this.bar.remove(); this.cap.remove(); return false; }
       if (this.state === "listening") {
         if (this.reattach && (!this.curTrack || this.curTrack.readyState !== "live")) this.reattach();
+        if (this.auto) { this.checkStuck(); if (this.state !== "listening") return true; }
         const v = this.v, d = this.mainDur || v.duration || 1;
+        // 사이트가 끝 시각에서 자꾸 멈춰 세움 (영상 파일은 조금 더 남았지만 다 들은 것)
+        if (!this.auto && v.paused && (this.resumes || []).length >= 8 && v.currentTime > d * 0.95) { this.finish(); return true; }
         const left = (d - v.currentTime) / (v.playbackRate || 1);
         const hint = "";
         this.ui({
@@ -833,6 +893,7 @@
       } else {
         for (const [v, c] of ctrls) {
           if (isFinite(v.duration) && Math.abs(v.duration - role.duration) < 2 && c.state !== "listening") {
+            msg({ type: "autoLive" });
             c.startPart(role);
             return;
           }

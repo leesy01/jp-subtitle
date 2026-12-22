@@ -42,7 +42,9 @@ SAMPLING = {"temperature": 0.7, "top_p": 0.6, "top_k": 20, "repeat_penalty": 1.0
 # 모델 일부가 CPU 로 넘어가 오히려 느려짐 (2026-12-21 3060 Ti: 4줄 68~85초 → 16줄 40~48초 / 493줄, 12288 이면 97~122초)
 PARALLEL = 16
 CTX_PER_SLOT = 512
-EXTRA_ARGS = []
+# 그래픽카드에 올린 모델을 램에도 한 벌 더 쥐고 있지 않게 (기본값 mmap), 프롬프트 캐시도 끔 (기본 최대 8GB, 한 줄씩 번역이라 쓸모없음)
+# → 램 6.5GB → 1.2GB, 속도 같음. 게임을 켜 두면 남은 램이 0.1GB 아래까지 떨어졌었다
+EXTRA_ARGS = ["--load-mode", "none", "--cache-ram", "0"]
 _LOCK = threading.Lock()          # 받기·번역 서버 켜기는 한 번에 하나 (링크 작업과 크롬 작업이 겹쳐도 서버는 한 벌을 같이 씀)
 
 
@@ -303,6 +305,10 @@ class LocalTranslator:
     def __init__(self, title=""):
         self.title = title
         self.failed, self.fail_reasons = 0, {}
+
+    def ready(self):
+        """모델을 이미 받아 뒀는지."""
+        return installed()
 
     def check(self, progress=None):
         """받기(없으면) + 한 줄 시험 번역. 모델 표시 이름을 돌려준다."""
