@@ -303,6 +303,13 @@ class WebSubServer:
     EARLY_CHUNK = 150.0     # 듣는 동안 영상 시간으로 이만큼(초) 모일 때마다 앞부분을 미리 받아씀 (크면 다 듣고 나서 남는 게 많음)
     EARLY_SEARCH = 60.0     # 자르는 곳: 조각 끝 이만큼 안에서 가장 조용한 곳
 
+    def early_chunk(self, sess):
+        """이번에 미리 받아쓸 길이(영상 초). 첫 조각은 토막마다 75~150초로 다르게 →
+        15토막이 같은 때 150초를 채울 때까지 80초쯤 놀던 그래픽카드가 40초쯤부터 일하고, 일이 한꺼번에 몰리지 않는다."""
+        if sess.early_done:
+            return self.EARLY_CHUNK
+        return self.EARLY_CHUNK * (0.5 + 0.5 * (max(0, sess.part) % 6) / 5)
+
     def _early_loop(self):
         """나눠 듣기 토막들이 소리를 보내는 동안, EARLY_CHUNK 씩 모이면 그 앞부분을 미리 받아쓴다.
         (예전엔 다 듣고 나서 한꺼번에: 148분 영상이 듣기 15분 뒤 받아쓰기 7분 더) → 다 들으면 남은 꼬리만."""
@@ -313,7 +320,7 @@ class WebSubServer:
             todo = [s for s in list(self.sessions.values())
                     if s.job is not None and s.status == "capturing" and not s.cancel.is_set()
                     and not s.early_failed and (s.plain or abs(s.job_rate() - 1.0) < 0.15)
-                    and (s.samples - s.early_done) / s.sample_rate * s.job_rate() >= self.EARLY_CHUNK + 5]
+                    and (s.samples - s.early_done) / s.sample_rate * s.job_rate() >= self.early_chunk(s) + 5]
             if not todo:
                 if used and self._early_translate():
                     continue
@@ -375,16 +382,16 @@ class WebSubServer:
 
     def _early_piece(self, sess):
         sr = sess.sample_rate
-        a = sess.early_done
-        audio, to_sample = self.read_plain(sess, a, a + int((self.EARLY_CHUNK + 5) / sess.job_rate() * sr)) \
-            if sess.plain else (self.read_pcm(sess, a, a + int((self.EARLY_CHUNK + 5) * sr)), lambda t: a + t * sr)
+        a, chunk = sess.early_done, self.early_chunk(sess)
+        audio, to_sample = self.read_plain(sess, a, a + int((chunk + 5) / sess.job_rate() * sr)) \
+            if sess.plain else (self.read_pcm(sess, a, a + int((chunk + 5) * sr)), lambda t: a + t * sr)
         n = len(audio) // 1600
         if n < 10:
             return
         rms = np.sqrt(np.mean(audio[:n * 1600].reshape(n, 1600) ** 2, axis=1))
         sm = np.convolve(rms, np.ones(5) / 5, mode="same")
-        i0, i1 = int((self.EARLY_CHUNK - self.EARLY_SEARCH) * 10), min(n, int(self.EARLY_CHUNK * 10))
-        cut = (i0 + int(np.argmin(sm[i0:i1]))) / 10 if i1 > i0 else self.EARLY_CHUNK
+        i0, i1 = int((chunk - min(self.EARLY_SEARCH, chunk / 3)) * 10), min(n, int(chunk * 10))
+        cut = (i0 + int(np.argmin(sm[i0:i1]))) / 10 if i1 > i0 else chunk
         clip = audio[:int(cut * engine.SAMPLE_RATE)]
         if sess.lang is None:
             sess.lang = engine.detect_lang(engine.get_model(), clip)
@@ -732,9 +739,12 @@ class WebSubServer:
             if not d:
                 return {"status": "none"}
             mode = self.get_srt_mode()
+            shown = d["lines"] if mode == "ja" else [
+                {"s": l.start, "e": l.end, "ja": l.ja, "ko": l.ko} for l in engine.show_lines(
+                    [engine.Line(x["s"], x["e"], x["ja"], x.get("ko") or "") for x in d["lines"]])]
             return {"status": "ready", "translated": d.get("translated", False), "partial": d.get("partial", False),
                     "warn": d.get("warn", ""), "note": d.get("note", ""), "mode": mode,
-                    "lines": d["lines"]}
+                    "lines": shown}
         if path == "/start" and method == "POST":
             for s in list(self.sessions.values()):          # 같은 영상 예전 세션은 정리 (나눠 듣기 구간끼리는 빼고)
                 if s.key == body.get("key") and s.status == "capturing" and not s.job and not body.get("auto"):

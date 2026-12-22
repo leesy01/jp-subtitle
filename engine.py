@@ -754,10 +754,67 @@ def fmt_time(t):
     return f"{h:02}:{m:02}:{s:02},{ms:03}"
 
 
+SHOW_CHARS = 36     # 한 번에 띄우는 한국어 글자 수가 이보다 많거나
+SHOW_SECS = 7.0     # 이보다 오래 떠 있으면 나눠서 띄움
+_CLAUSE = re.compile(r"(고|며|면|지만|는데|은데|ㄴ데|인데|아서|어서|여서|해서|니까|으니|때문에|경우|경우에|다고|라고|도록|려고|다가|거나|든지|때|후에|전에|위해|따라|대해|관해|통해)$")
+_PARTICLE = re.compile(r"(은|는|이|가|을|를|에|에서|에게|로|으로|와|과|도|까지|부터)$")
+
+_HOLD = re.compile(r"^(.*의|이|그|저|이번|이런|그런|저런|이러한|그러한|어떤|모든|각|구|현|신|전|및|또는|또한|한|안|못|더|가장|매우|"
+                   r"같은|.*[한된될할던인운은는]|제\d+)$")                       # 뒷말을 꾸미는 말 → 이 뒤에선 되도록 안 끊음
+_BOUND = re.compile(r"^(있|없|않|못하|수 |것|거[예죠라]|게 |때|때문|할 수|하는 것|한 것|합니다|됩니다|하겠|싶|보[이입]|이라|라고|등[을의 ]|등$|및 |중)")   # 앞말에 붙는 말
+
+
+def split_ko(text, secs):
+    """긴 한국어 자막을 자연스러운 곳(문장부호 > 이어 주는 말 > 조사)에서 나눈다. 짧으면 [text] 그대로."""
+    text = text.strip()
+    if len(text) <= SHOW_CHARS and secs <= SHOW_SECS:
+        return [text]
+    n = max(-(-len(text) // SHOW_CHARS), -(-secs // SHOW_SECS))
+    n = int(min(n, len(text) // 12, secs // 2))       # 너무 짧은 조각·너무 빨리 지나가는 조각은 안 만듦
+    if n < 2:
+        return [text]
+    size, out, at = len(text) / n, [], 0
+    for k in range(1, n):
+        want, best = size * k, None
+        for i in range(at + 8, len(text) - 7):
+            if text[i] != " " or abs(i - want) > size * 0.45:
+                continue
+            word = text[at:i].rsplit(" ", 1)[-1]
+            bonus = 0.45 if word[-1] in ",.?!…" else 0.28 if _CLAUSE.search(word) else 0.1 if _PARTICLE.search(word) else 0
+            if _BOUND.match(text[i + 1:]):
+                bonus -= 0.4
+            elif bonus < 0.2 and _HOLD.match(word) and not re.search(r"(에는|에서는|로는|[가-힣]{2,}(자|들|부|법)는|것은)$", word):
+                bonus -= 0.25
+            score = abs(i - want) / size - bonus
+            if best is None or score < best[0]:
+                best = (score, i)
+        if best:
+            out.append(text[at:best[1]].strip())
+            at = best[1] + 1
+    return out + [text[at:].strip()]
+
+
+def show_lines(lines):
+    """화면에 띄울 줄. 번역은 문장 통째로 하고(그래야 자연스러움) 띄울 때만 나눈다 — 저장된 줄은 그대로.
+    나뉜 시각은 글자 수에 비례해서."""
+    out = []
+    for l in lines:
+        parts = split_ko(l.ko or "", l.end - l.start)
+        if len(parts) < 2:
+            out.append(l)
+            continue
+        total, t, dur = sum(map(len, parts)), l.start, l.end - l.start
+        for i, p in enumerate(parts):
+            e = l.end if i == len(parts) - 1 else round(t + dur * len(p) / total, 2)
+            out.append(Line(t, e, l.ja, p))
+            t = e
+    return out
+
+
 def write_srt(path, lines, mode="ko"):
     """mode: ko = 한국어만, both = 한국어 + 아래 작게 일본어, ja = 일본어만."""
     out = []
-    for i, ln in enumerate(lines, 1):
+    for i, ln in enumerate(lines if mode == "ja" else show_lines(lines), 1):
         if mode == "ja" or not ln.ko:
             text = ln.ja
         elif mode == "both":
