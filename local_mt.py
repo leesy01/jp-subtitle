@@ -37,6 +37,10 @@ DOWNLOADS = [   # (주소, 크기, 풀 곳 — None 이면 모델 파일)
 TOTAL_BYTES = sum(d[1] for d in DOWNLOADS)
 PROMPT = ("Translate the following text into Korean. Note that you should only output the translated result "
           "without any additional explanation:{text}")
+# 원문은 존댓말인데 반말로 나온 줄만 이걸로 다시 (2026-12-23: 그냥 다시 뽑으면 3/18, 이 지시로는 18/18 고쳐짐)
+POLITE_PROMPT = ("Translate the following text into Korean. Use plain polite speech (해요체 or 합니다체){me}, without adding "
+                 "the honorific -시-. Note that you should only output the translated result without any additional "
+                 "explanation:{text}")
 TERMS_PROMPT = "Reference the following translations:{pairs}"
 SAMPLING = {"temperature": 0.7, "top_p": 0.6, "top_k": 20, "repeat_penalty": 1.05}   # 모델 안내 그대로
 # 동시에 16줄. 전체 문맥(16×512=8192)은 예전(4×2048)과 같게 — 더 키우면 8GB 그래픽카드에 다 안 들어가
@@ -293,6 +297,27 @@ def _left(out):
     return len(_LEFT.findall(out))
 
 
+_END = re.compile(r"[\s、。．，,.!?！？…~〜～ー♪「」『』()（）\"'”“]+$")
+_JA_POLITE = re.compile(r"(です|ます|ました|ません|でした|ましょう|ください|下さい)"
+                        r"(か|ね|よ|な|けど|けれど|けども|けれども|が|から|ので|し|と|って|わ|の|ん)*$")
+_JA_QUOTE = re.compile(r"俺|オレ|おれ|って言|と言|っていう|「|『")          # 남의 말을 옮기는 줄의 '나' 는 그대로 둔다
+_KO_CASUAL = re.compile(r"(했어|었어|았어|였어|졌어|겠어|있어|없어|같아|많아|좋아|싶어|잖아|거야|이야|아니야|해|돼|줘|봐|와|거든|구나|네|지|냐|자)$")
+_KO_ME = re.compile(r"(?:^|[\s,.\"'“‘])(나는|나도|나를|나의|나한테|나에게|내가|내|난|날|나와|나랑)(?=[\s,.?!]|$)")
+
+
+def _rude(ja, ko):
+    """원문은 분명히 존댓말(です·ます)인데 번역은 반말·'~다' 이거나 자기를 '나' 라고 하면 True.
+    원문 말투가 분명하지 않은 줄은 건드리지 않는다."""
+    if not _JA_POLITE.search(_END.sub("", ja)):
+        return False
+    t = _END.sub("", re.sub(r"(?<=[요다죠]), ?네[\s.!?…]*$", "", ko))          # '…하고요, 네.' 의 맞장구는 빼고 본다
+    if len(t) >= 3 and t.endswith(("니다", "니까", "시다")) and "가" <= t[-3] <= "힣" and (ord(t[-3]) - 0xAC00) % 28 == 17:
+        casual = False
+    else:
+        casual = bool(re.search(r"[가-힣]다$", t) or _KO_CASUAL.search(t))
+    return casual or bool(_KO_ME.search(ko) and not _JA_QUOTE.search(ja))
+
+
 def _room(text):
     """번역 길이 한도 (토큰). 자막 줄은 보통 50자 안팎이라 160 이면 넉넉하고, 아주 긴 줄도 잘리지 않게 늘림.
     한 줄 문맥이 512 라서 지시문·용어집과 합쳐 넘치지 않게 400 까지."""
@@ -327,7 +352,7 @@ class LocalTranslator:
             raise TranslateError("시험 번역이 비어 있어요.")
         return f"Hy-MT3 7B · 시험 번역: {out}"
 
-    def _content(self, text, mem):
+    def _content(self, text, mem, prompt=PROMPT):
         if mem is not None:     # 용어집 이름이 이 줄에 있으면 같이 알려 줌 (사용자가 정한 것 먼저)
             try:
                 terms, _fixes = mem.hints(text)
@@ -335,8 +360,19 @@ class LocalTranslator:
             except Exception:       # noqa: BLE001
                 pairs = []
             if pairs:
-                return TERMS_PROMPT.format(pairs="\n".join(pairs)) + "\n\n" + PROMPT.format(text=text)
-        return PROMPT.format(text=text)
+                return TERMS_PROMPT.format(pairs="\n".join(pairs)) + "\n\n" + prompt.format(text=text)
+        return prompt.format(text=text)
+
+    def _polite(self, srv, text, mem, out):
+        """존댓말 대사가 반말로 나왔으면 존댓말로 다시. 잘 안 되면 원래 번역 그대로."""
+        me = "" if _JA_QUOTE.search(text) else " and refer to the speaker as 저"
+        prompt = POLITE_PROMPT.replace("{me}", me)
+        for _ in range(2):
+            new = _clean(srv.ask(self._content(text, mem, prompt), max_tokens=_room(text)))
+            if new and not _rude(text, new) and _left(new) <= _left(out) and len(new) <= 2 * len(out) + 10 \
+                    and not re.search(r"(요|죠|다)요[\s.!?,…]*$", new):
+                return new
+        return out
 
     def retranslate(self, text, avoid=(), progress=None):
         """한 줄을 다시 (고치기 창의 [다시]). avoid 와 다른 번역이 나올 때까지 조금 더 자유롭게 몇 번."""
@@ -400,6 +436,11 @@ class LocalTranslator:
                                                  temperature=temp, top_p=0.9))
                             if new and _left(new) < _left(out):
                                 out = new
+                        if out and _rude(text, out):
+                            try:
+                                out = self._polite(srv, text, mem, out)
+                            except Exception:       # noqa: BLE001 — 말투만 못 고친 것, 번역은 그대로 씀
+                                pass
                         break
                     except Exception:       # noqa: BLE001
                         if not srv.alive():
