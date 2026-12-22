@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import uuid
 from dataclasses import dataclass, field
 
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
@@ -43,6 +44,34 @@ CREATE_NO_WINDOW = 0x08000000
 
 class Cancelled(Exception):
     pass
+
+
+_SAVE_LOCK = threading.Lock()
+
+
+def save_json_file(path, data, indent=None, wait=3.0):
+    """JSON 을 임시 파일에 쓰고 바꿔치기. 여러 스레드가 동시에 불러도 되고 (한 번에 하나씩, 임시 파일 이름도 따로),
+    백신 검사나 읽는 중이라 잠깐 막히면 wait 초까지 다시 해 본다. 그래도 안 되면 OSError."""
+    path = str(path)
+    text = json.dumps(data, ensure_ascii=False, indent=indent)
+    end = time.monotonic() + wait
+    with _SAVE_LOCK:
+        while True:
+            tmp = f"{path}.{uuid.uuid4().hex[:8]}.tmp"
+            try:
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    fh.write(text)
+                os.replace(tmp, path)
+                return
+            except OSError:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+                if time.monotonic() >= end:
+                    raise
+                time.sleep(0.1)
 
 
 @dataclass
@@ -651,11 +680,7 @@ class Memory:
         with self.lock:
             data = {"terms": self.terms, "fixes": self.fixes}
             try:
-                os.makedirs(os.path.dirname(self.path), exist_ok=True)
-                tmp = self.path + ".tmp"
-                with open(tmp, "w", encoding="utf-8") as fh:
-                    json.dump(data, fh, ensure_ascii=False, indent=1)
-                os.replace(tmp, self.path)
+                save_json_file(self.path, data, indent=1, wait=1.0)
             except OSError:
                 pass
 

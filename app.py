@@ -89,11 +89,7 @@ def load_json(path, default):
 
 def save_json(path, data):
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(path.suffix + ".tmp")
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=1)
-        os.replace(tmp, path)
+        engine.save_json_file(path, data, indent=1, wait=1.0)
     except Exception:
         log_error("save_json")
 
@@ -897,7 +893,7 @@ class App:
         self.set_steps("done")
         el = int(time.time() - self.started_at)
         what = "한국어 자막" if d["translated"] else "원문 자막"
-        extra = f"\n(번역 실패: {d['warn']})" if d.get("warn") else ""
+        extra = f"\n({d['warn']})" if d.get("warn") else ""
         self.set_progress_text(f"✔ {what} 완성 ({d['lines']}줄, {el // 60}분 {el % 60}초 걸림)\n"
                                f"크롬에서 그 페이지를 열고 재생하면 자막이 나와요{extra}", C["ok"])
         self.url.delete(0, "end")
@@ -968,7 +964,12 @@ class App:
         for w in self.list.winfo_children():
             w.destroy()
         f = self.f
-        items = [h for h in self.history if os.path.exists(h.get("video_path", ""))] + load_web_items()
+        web_items = load_web_items()
+        web = getattr(self, "web", None)
+        for h in web_items:             # 만들다 멈춘 자막(오류·앱 종료)이 영영 '번역 중' 으로 남지 않게 → [번역] 으로 이어서
+            if h["partial"] and not (web and web.is_working(h["path"])):
+                h["partial"] = False
+        items = [h for h in self.history if os.path.exists(h.get("video_path", ""))] + web_items
         items.sort(key=lambda h: h.get("created", 0), reverse=True)
         sizes = {h["id"]: item_size(h) for h in items}
         total = sum(sizes.values())
@@ -1114,12 +1115,10 @@ class App:
             ok = True
         finally:                                              # 또 멈춰도 이번에 번역한 만큼은 남긴다
             d["lines"] = [{"s": l.start, "e": l.end, "ja": l.ja, "ko": l.ko} for l in lines]
+            d["partial"], d["note"] = False, ""
             if ok:
                 d["translated"], d["warn"] = True, ""
-            tmp = item["path"] + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as fh:
-                json.dump(d, fh, ensure_ascii=False)
-            os.replace(tmp, item["path"])
+            engine.save_json_file(item["path"], d)
         self.q.put(("web_translated", {"left": getattr(tr, "failed", 0), "reasons": getattr(tr, "fail_reasons", {})}))
 
     def on_web_translated(self, d):
@@ -1155,10 +1154,7 @@ class App:
                 with open(item["path"], encoding="utf-8") as fh:
                     d = json.load(fh)
                 d["lines"] = [{"s": l.start, "e": l.end, "ja": l.ja, "ko": l.ko} for l in lines]
-                tmp = item["path"] + ".tmp"
-                with open(tmp, "w", encoding="utf-8") as fh:
-                    json.dump(d, fh, ensure_ascii=False)
-                os.replace(tmp, item["path"])
+                engine.save_json_file(item["path"], d, wait=1.0)
                 self.refresh_list()
         else:
             lines = read_lines(item["id"])

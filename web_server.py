@@ -178,9 +178,13 @@ class WebSubServer:
         self.jobs = {}                  # AutoJob
         self.httpd = None
         self.error = None
+        self.unsaved = {}               # 파일에 못 쓴 완성 자막: 파일 경로 → 내용 (1분마다 다시 저장해 봄)
 
     # ---------- 저장된 자막
     def load_subs(self, key):
+        waiting = self.unsaved.get(key_file(self.store_dir, key))
+        if waiting:
+            return waiting
         try:
             with open(key_file(self.store_dir, key), encoding="utf-8") as f:
                 return json.load(f)
@@ -188,15 +192,31 @@ class WebSubServer:
             return None
 
     def save_subs(self, sess, lines, translated, partial=False, warn="", note=""):
-        """warn: 번역이 중간에 멈췄거나 빠진 줄이 있을 때 까닭 (확장 프로그램·앱 목록이 그대로 보여 줌)."""
+        """warn: 번역이 중간에 멈췄거나 빠진 줄이 있을 때 까닭 (확장 프로그램·앱 목록이 그대로 보여 줌).
+        저장이 막혀도 오류를 내지 않는다 (예전엔 번역 스레드들이 같은 임시 파일을 동시에 써서
+        Permission denied 가 나고, 30분 넘게 만든 자막이 통째로 버려졌다). 완성본을 못 썼으면 안내 글을 돌려준다."""
         data = {"key": sess.key, "title": sess.title, "url": sess.url, "duration": sess.duration,
                 "translated": translated, "partial": partial, "warn": warn, "note": note, "created": time.time(),
                 "lines": [{"s": l.start, "e": l.end, "ja": l.ja, "ko": l.ko} for l in lines]}
         p = key_file(self.store_dir, sess.key)
-        tmp = p.with_suffix(".tmp")
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False)
-        os.replace(tmp, p)
+        try:
+            engine.save_json_file(p, data, wait=0.3 if partial else 5.0)
+        except OSError as e:
+            if partial:                 # 중간 저장은 다음 번에 또 하니 넘어감
+                return ""
+            self.unsaved[p] = data
+            return f"자막은 다 만들었지만 파일로 저장하지 못했어요 ({e.strerror}). 앱을 끄지 말고 두면 1분마다 다시 저장해요"
+        self.unsaved.pop(p, None)
+        return ""
+
+    def flush_unsaved(self):
+        for p, data in list(self.unsaved.items()):
+            try:
+                engine.save_json_file(p, data, wait=0.3)
+            except OSError:
+                continue
+            if self.unsaved.get(p) is data:
+                del self.unsaved[p]
 
     # ---------- 처리
     @staticmethod
@@ -367,9 +387,10 @@ class WebSubServer:
                     warn = missing_warn(tr)
                 except engine.TranslateError as e:      # 번역이 안 돼도 받아쓴 자막(과 번역된 앞부분)은 남긴다
                     warn = str(e)
-            self.save_subs(sess, lines, translated, warn=warn)
+            unsaved = self.save_subs(sess, lines, translated, warn=warn)
             sess.status, sess.progress = "ready", 1.0
-            sess.message = f"{len(lines)}줄" + (f" (번역 실패: {warn})" if warn else "")
+            sess.message = f"{len(lines)}줄" + (f" (번역 실패: {warn})" if warn else "") + \
+                (f" ({unsaved})" if unsaved else "")
             self.notify("web_done", {"title": sess.title, "lines": len(lines), "translated": translated})
         except engine.Cancelled:
             sess.status, sess.message = "cancelled", "취소했어요."
@@ -490,9 +511,9 @@ class WebSubServer:
                     warn = missing_warn(tr)
                 except engine.TranslateError as e:
                     warn = str(e)
-            self.save_subs(job, lines, job.translated, warn=warn)
+            unsaved = self.save_subs(job, lines, job.translated, warn=warn)
             job.nlines = len(lines)
-            job.message = warn
+            job.message = " · ".join(x for x in (warn, unsaved) if x)
             job.status, job.progress = "ready", 1.0
             self.log_timing(job, t_heard, t_asr0, t_asr1, time.time())
         except engine.Cancelled:
@@ -693,8 +714,16 @@ class WebSubServer:
         threading.Thread(target=self._early_loop, daemon=True).start()
         return True
 
+    def is_working(self, path):
+        """이 자막 파일을 지금 만들고 있는 중이면 True."""
+        done = ("ready", "error", "cancelled")
+        return any(x.key and x.status not in done and key_file(self.store_dir, x.key) == Path(path)
+                   for x in list(self.jobs.values()) + list(self.sessions.values()))
+
     def is_idle(self):
         """크롬에서 듣거나 받아쓰는 중인 게 없으면 True (새 버전으로 다시 켜도 되는지)."""
+        if self.unsaved:                # 아직 파일로 못 쓴 자막이 있음 → 다시 켜면 사라짐
+            return False
         done = ("ready", "error", "cancelled")
         return all(s.status in done for s in list(self.sessions.values())) and \
             all(j.status in done for j in list(self.jobs.values()))
@@ -710,6 +739,7 @@ class WebSubServer:
         """소리가 10분 넘게 안 온 세션은 정리 (탭을 닫았을 때 등)."""
         while True:
             time.sleep(60)
+            self.flush_unsaved()
             now = time.time()
             for jid, j in list(self.jobs.items()):
                 # 듣는 중인데 2분 넘게 소리가 안 오면 (크롬을 닫았을 때 등) 실패로
