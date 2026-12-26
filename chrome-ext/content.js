@@ -378,6 +378,11 @@
       } catch (e) {
         throw new Error("이 영상은 다른 사이트에서 불러온 것이라 소리를 가져올 수 없어요.");
       }
+      // 소리만 쓴다: 화면 통로를 열어 두면 크롬이 화면을 계속 꺼내느라, 가려진 탭의 화면 처리를 못 끈다
+      // (멈춰도 영상 재생과 소리 통로는 그대로. 영상 소스가 바뀌면 새 화면 통로가 생기므로 그때도 멈춤)
+      const dropVideo = () => { for (const t of stream.getVideoTracks()) t.stop(); };
+      dropVideo();
+      stream.addEventListener("addtrack", dropVideo);
       if (!stream.getAudioTracks().length) {
         // 재생을 시작해야 소리 트랙이 생기는 플레이어
         await new Promise((res) => {
