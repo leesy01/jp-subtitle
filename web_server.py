@@ -89,6 +89,7 @@ class AutoJob:
         self.notes = []             # 토막을 다시 연 까닭 (timing.txt 에 적음)
         self.early_ko = {}          # 듣는 동안 미리 번역한 줄: 원문 → 한국어
         self.early_tr = False       # 미리 번역은 한 번만
+        self.stats0 = dict(engine.STATS)     # 이 작업 전까지의 받아쓰기 기록 (timing.txt 엔 늘어난 만큼)
         self.cancel = threading.Event()
         self.created = self.touched = time.time()
 
@@ -609,11 +610,13 @@ class WebSubServer:
             early = 100 * sum(s.early_done for s in ps) / max(1, sum(s.samples for s in ps))
             rate = sum(s.job_rate() for s in ps) / max(1, len(ps))
             again = f"  다시 연 토막 {len(job.notes)} ({', '.join(sorted(set(job.notes)))})" if job.notes else ""
+            st = {k: v - job.stats0.get(k, 0) for k, v in engine.STATS.items()}
+            speed = f", {st['audio'] / st['busy']:.0f}배속, 다시 시도 {st['retried']}/{st['pieces']}조각" if st["busy"] > 0 else ""
             why = " ".join(sorted({s.early_why for s in ps if s.early_why}))
             with open(self.store_dir.parent / "timing.txt", "a", encoding="utf-8") as f:
                 f.write(f"{time.strftime('%Y-%m-%d %H:%M')}  영상 {job.duration / 60:.0f}분 {len(job.segs)}토막 {rate:.1f}배속  "
                         f"듣기 {m(job.created, t_heard)}  기다림 {m(t_heard, t_asr0)}  받아쓰기 {m(t_asr0, t_asr1)}"
-                        f"({engine.DEVICE or '?'}, 미리 {early:.0f}%{' ' + why if why else ''})  번역 {m(t_asr1, t_done)}(미리 {len(job.early_ko)}줄)  {engine.DEVICE_WHY}{again}\n")
+                        f"({engine.DEVICE or '?'}, 미리 {early:.0f}%{' ' + why if why else ''}{speed})  번역 {m(t_asr1, t_done)}(미리 {len(job.early_ko)}줄)  {engine.DEVICE_WHY}{again}\n")
         except Exception:       # noqa: BLE001
             pass
 

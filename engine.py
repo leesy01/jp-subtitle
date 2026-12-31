@@ -327,10 +327,18 @@ def unload_model():
     gc.collect()
 
 
+# 받아쓴 말이 되풀이되면(웃음·비명·감탄 등) 온도를 올려 가며 다시 받아쓴다. 기본값(0.2씩 6번)은 반복되는 소리에서 3배 넘게 느려짐
+# → 4번으로. 사람 자막과 비교: 실패한 조각 9개를 16번씩 되풀이해도 틀린 글자 수가 같고(-10 ± 47자), 반복되는 소리에서 25% 빠름.
+# 마지막 1.0 을 빼면 확실히 나빠지고(+230~370자), 아예 다시 안 하면 콩트·클립 오류가 18 → 31% 로 뜀 → 빼지 말 것
+RETRY_TEMPS = [0.0, 0.2, 0.6, 1.0]
+STATS = {"audio": 0.0, "busy": 0.0, "pieces": 0, "retried": 0}     # 받아쓰기 속도 기록용 (timing.txt)
+
+
 def transcribe(audio, hint="", progress=None, cancel=None, media=None, lang=None):
     """media: 원래 영상·소리 파일 (예전 노래 목소리 뽑기용, 지금은 안 씀 — 부르는 쪽 호환용으로 남김).
     lang: 이미 아는 언어 ("ja"/"en") — 조각씩 받아쓸 때 첫 조각에서 정한 걸 계속 쓴다."""
     model = get_model()
+    t0 = time.perf_counter()
     lang = lang or detect_lang(model, audio)
     if lang != "ja" and hint and _ja(hint):
         hint = ""                                       # 일본어 제목은 영어 받아쓰기를 일본어 쪽으로 끌어당김
@@ -339,10 +347,12 @@ def transcribe(audio, hint="", progress=None, cancel=None, media=None, lang=None
                 initial_prompt=hint or None,            # 영상 제목 → 이름·한자(傷害/障害 같은 동음이의어) 힌트
                 # turbo 모델의 문장 시간은 1초 단위로 뭉개져 대사보다 최대 0.85초 일찍 뜸 →
                 # 단어마다 시간을 재서 첫 단어가 나올 때 띄운다
-                word_timestamps=True)
+                word_timestamps=True, temperature=RETRY_TEMPS)
     lines = _listen(model, audio, opts, progress, cancel)
     # 그래도 소리가 큰데 줄이 없는 5초 넘는 구간이 남으면 (Whisper 가 30초 창 하나를 통째로 건너뛰는 경우) 다시 들어 봄
     lines += _relisten(model, audio, lines, opts, cancel)
+    STATS["audio"] += len(audio) / SAMPLE_RATE
+    STATS["busy"] += time.perf_counter() - t0
     lines.sort(key=lambda l: l.start)
     return tidy_lines(lines)
 
@@ -376,9 +386,14 @@ def _listen(model, audio, opts, progress=None, cancel=None):
     clips = [t for a, b in zip(cuts, cuts[1:]) for t in (a, b)]
     segs, _info = model.transcribe(audio, vad_filter=False, clip_timestamps=clips, **opts)
     lines = []
+    retried = set()
+    STATS["pieces"] += len(clips) // 2
     for s in segs:
         if cancel and cancel.is_set():
             raise Cancelled()
+        if s.temperature and s.seek not in retried:
+            retried.add(s.seek)
+            STATS["retried"] += 1
         sure = s.no_speech_prob < 0.6 and s.avg_logprob > -0.8 and s.compression_ratio < 2.4
         # 지어낸 문장은 줄로 나뉘면 'ご' / '視聴ありがとうございました' 처럼 쪼개져 줄마다 보면 못 잡음 → 구간 전체로 봄
         made_up = any(p in s.text.replace(" ", "") for p in PHANTOMS)
