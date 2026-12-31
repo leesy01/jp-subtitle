@@ -31,5 +31,24 @@
     await chrome.storage.local.set({ offSites: next });
     show();
   });
+  // 자막 크기·위치: 누르면 보고 있는 영상의 자막이 바로 바뀐다
+  async function choices(id, key, first, options) {
+    const saved = (await chrome.storage.local.get(key))[key];
+    let now = options.some(([, v]) => v === saved) ? saved : first;
+    const draw = () => { for (const b of $(id).children) {
+      b.className = b.value === String(now) ? "on" : "";
+      b.setAttribute("aria-pressed", b.value === String(now));
+    } };
+    for (const [name, v] of options) {
+      const b = document.createElement("button");
+      b.textContent = name;
+      b.value = String(v);
+      b.addEventListener("click", async () => { now = v; draw(); await chrome.storage.local.set({ [key]: v }); });
+      $(id).appendChild(b);
+    }
+    draw();
+  }
+  choices("size", "capSize", 1, [["작게", 0.8], ["보통", 1], ["크게", 1.3], ["아주 크게", 1.6]]);
+  choices("pos", "capPos", "low", [["아래", "low"], ["조금 위", "mid"], ["맨 위", "top"]]);
   show();
 })();

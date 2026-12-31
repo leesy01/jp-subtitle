@@ -49,6 +49,10 @@
       }
     });
 
+  // 자막 모양 (툴바 아이콘에서 고름): size = 글자 크기 배율, pos = low(아래) | mid(조금 위) | top(맨 위)
+  const CAP = { size: 1, pos: "low" };
+  const CUE_LINE = { low: -2, mid: -5, top: 1 };      // 영상만 전체 화면일 때 쓰는 기본 자막의 줄 위치
+
   const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
   // 다 만든 자막의 안내: 다 번역됐으면 "", 아니면 몇 줄이 왜 원문으로 남았는지 (영어 영상도 있어서 '일본어' 라고 안 함)
   const subsMsg = (s) => {
@@ -106,7 +110,9 @@
         this.renderCap();
         this.raf = requestAnimationFrame(loop);
       };
-      v.addEventListener("play", () => { if (!this.raf) this.raf = requestAnimationFrame(loop); });
+      const run = () => { if (!this.raf) this.raf = requestAnimationFrame(loop); };
+      v.addEventListener("play", run);
+      if (!v.paused) run();                  // 확장이 붙기 전에 이미 재생 중이면 play 신호가 다시 안 온다
       // 영상을 한 번 재생하면, 게임 등 다른 창을 눌러도 계속 재생되게 (일부 사이트는 창을 벗어나면 일부러 멈춘다).
       // page.js 가 이 표시를 보고 '창이 가려짐/초점 잃음' 신호를 사이트에 안 보낸다. 사이트별로 확장을 꺼 두면 안 함.
       const keep = () => {
@@ -225,9 +231,16 @@
       for (const c of Array.from(t.cues || [])) t.removeCue(c);
       for (const l of this.lines) {
         const cue = new VTTCue(l.s, l.e, this.cueText(l, mode));
-        cue.line = -2;
+        cue.line = CUE_LINE[CAP.pos];
         t.addCue(cue);
       }
+      this.renderCap();
+    }
+
+    // 자막 크기·위치를 바꿨을 때 (보고 있는 자막에 바로)
+    restyle() {
+      this.v.style.setProperty("--jpsub-size", CAP.size);
+      for (const c of Array.from((this.track && this.track.cues) || [])) c.line = CUE_LINE[CAP.pos];
       this.renderCap();
     }
 
@@ -278,10 +291,16 @@
           ? `${esc(ko)}<span class="jpsub-cap-ja">${esc(l.ja)}</span>` : esc(ko || l.ja);
       }
       const r = v.getBoundingClientRect();
-      const size = Math.max(15, Math.min(44, r.height * 0.052));
+      const size = Math.max(15, Math.min(44, r.height * 0.052)) * CAP.size;
       c.style.display = "block";
       c.style.left = r.left + r.width / 2 + "px";
-      c.style.bottom = Math.max(0, innerHeight - r.bottom) + r.height * 0.09 + "px";
+      if (CAP.pos === "top") {
+        c.style.bottom = "auto";
+        c.style.top = Math.max(0, r.top) + r.height * 0.06 + "px";
+      } else {
+        c.style.top = "auto";
+        c.style.bottom = Math.max(0, innerHeight - r.bottom) + r.height * (CAP.pos === "mid" ? 0.2 : 0.09) + "px";
+      }
       c.style.maxWidth = r.width * 0.9 + "px";
       c.style.fontSize = size + "px";
     }
@@ -845,18 +864,30 @@
     }
     if (window === top) msg({ type: "offState", off: OFF });
   }
+  async function applyCap() {
+    const { capSize, capPos } = await chrome.storage.local.get(["capSize", "capPos"]).catch(() => ({}));
+    CAP.size = capSize >= 0.5 && capSize <= 3 ? capSize : 1;
+    CAP.pos = CUE_LINE[capPos] ? capPos : "low";
+    for (const [, c] of ctrls) c.restyle();
+  }
   chrome.storage.onChanged.addListener((ch, area) => {
-    if (area === "local" && (ch.off || ch.offSites)) applyOff();
+    if (area !== "local") return;
+    if (ch.off || ch.offSites) applyOff();
+    if (ch.capSize || ch.capPos) applyCap();
   });
 
   // ---------- 영상 찾기
   const ctrls = new Map();
   function scan() {
-    for (const v of document.querySelectorAll("video")) if (!ctrls.has(v)) ctrls.set(v, new Ctrl(v));
+    for (const v of document.querySelectorAll("video")) if (!ctrls.has(v)) {
+      ctrls.set(v, new Ctrl(v));
+      ctrls.get(v).restyle();
+    }
     for (const [v, c] of ctrls) if (!c.tick()) ctrls.delete(v);
   }
   setInterval(scan, 250);
   applyOff();
+  applyCap();
   document.addEventListener("mousemove", (e) => {
     for (const [v, c] of ctrls) {
       const r = v.getBoundingClientRect();

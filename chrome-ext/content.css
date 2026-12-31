@@ -3,13 +3,13 @@ video::cue {
   background: rgba(0, 0, 0, 0.62);
   color: #ffffff;
   font-family: "Malgun Gothic", "맑은 고딕", sans-serif;
-  font-size: max(18px, 3.2vh);
+  font-size: calc(max(18px, 3.2vh) * var(--jpsub-size, 1));
   line-height: 1.35;
   text-shadow: 0 0 3px #000;
 }
 video::cue(.ja) {
   color: #d6d6d6;
-  font-size: max(13px, 2.2vh);
+  font-size: calc(max(13px, 2.2vh) * var(--jpsub-size, 1));
 }
 
 /* 툴바 아이콘에서 끈 페이지: 막대·자막 숨김 */
