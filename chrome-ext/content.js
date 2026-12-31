@@ -91,6 +91,19 @@
     return btoa(bin);
   }
 
+  // 소리 조각 → 모노. 예전엔 왼쪽 소리만 써서, 좌우가 다른 영상(애니·노래)은 오류가 12.7 → 13.7% 로 늘었다.
+  // 5.1 채널(왼·오·가운데…)은 대사가 가운데에 있으므로 가운데를 더 크게.
+  function toMono(a) {
+    const n = a.numberOfFrames, ch = a.numberOfChannels;
+    const mix = ch >= 5 ? [0.3, 0.3, 0.4] : ch >= 2 ? [0.5, 0.5] : [1];
+    const out = new Float32Array(n), one = new Float32Array(n);
+    mix.forEach((g, k) => {
+      a.copyTo(one, { planeIndex: k, format: "f32-planar" });
+      for (let i = 0; i < n; i++) out[i] += one[i] * g;
+    });
+    return out;
+  }
+
   class Ctrl {
     constructor(v) {
       this.v = v;
@@ -354,14 +367,14 @@
       // 영상 대신 탭 소리를 끈다 — 소리 꺼진 영상은 크롬·사이트가 뒤에서 멈추기도 해서
       this.tabMute = await muteTab(true);
       v.muted = !this.tabMute.ok;
-      v.currentTime = 0;
+      await this.toStart();
+      if (this.state !== "listening") return;       // 준비하는 사이 [중지] 를 누름
       setRate(v, RATE);
       try {
         await v.play();
       } catch (e) {
         /* 사용자가 직접 재생하면 이어짐 */
       }
-      this.watchSettle();
       this.onEnded = () => { if (!this.inAd()) this.finish(); };
       v.addEventListener("ended", this.onEnded);
       // 그래도 멈추면 (다른 곳 클릭, 사이트가 멈춤 등) 바로 이어서 재생
@@ -463,9 +476,7 @@
               try {
                 if (!this.sr) this.sr = a.sampleRate;
                 if (a.sampleRate === this.sr && gen === this.readGen) {
-                  const buf = new Float32Array(a.numberOfFrames);
-                  a.copyTo(buf, { planeIndex: 0, format: "f32-planar" });
-                  this.onAudio(buf);
+                  this.onAudio(toMono(a));
                 }
               } finally {
                 a.close();
@@ -762,10 +773,12 @@
       this.tabMute = { ok: false };       // 탭 소리는 확장 프로그램이 이미 꺼 둠 (되돌리지 않음)
       document.documentElement.dataset.jpsubListening = "1";
       v.muted = true;                     // 클릭 없이 재생하려면 영상 소리를 꺼야 함 (소리는 그래도 받아짐)
+      if (role.part > 0) { this.watchSettle(); this.seekPart(true); }
+      else await this.toStart();
+      if (this.state !== "listening") return;
+      this.movedAt = Date.now();
       setRate(v, AUTO_RATE);
-      this.seekPart(true);
       v.play().catch(() => {});
-      this.watchSettle();
       this.onEnded = () => { if (!this.inAd()) this.finish(); };
       v.addEventListener("ended", this.onEnded);
       this.resumes = [];
@@ -783,12 +796,37 @@
       v.addEventListener("pause", this.onPause);
     }
 
+    // 다른 위치로 건너뛴 뒤에만 0.4초를 버린다. 예전엔 재생이 (다시) 시작될 때마다 버려서,
+    // 영상이 끊겼다 이어질 때마다 대사가 0.8초(2배속)씩 빠졌다 — 그때 통로에 남은 소리는 바로 앞 소리라 버리면 안 됨
     watchSettle() {
       const v = this.v;
-      this.settleUntil = performance.now() + 400;
+      const drop = () => { this.settleUntil = performance.now() + 400; };
+      this.jumpedTo = true;
+      drop();
       if (this.onSettle) return;
-      this.onSettle = () => { this.settleUntil = performance.now() + 400; };
+      this.onSettle = (e) => {
+        if (e.type !== "playing") { this.jumpedTo = true; drop(); }
+        else if (this.jumpedTo) { this.jumpedTo = false; drop(); }
+      };
       for (const ev of ["seeking", "seeked", "playing"]) v.addEventListener(ev, this.onSettle);
+    }
+
+    // 맨 앞부터 들을 때: 멈춰 둔 채 처음으로 옮기고, 통로에 남은 소리가 다 빠진 뒤 재생한다 → 첫마디를 안 버려도 됨
+    async toStart() {
+      const v = this.v, wait = (ms) => new Promise((r) => setTimeout(r, ms));
+      this.watchSettle();
+      if (this.inAd()) { try { v.currentTime = 0; } catch (e) {} return; }
+      this.settleUntil = Infinity;
+      const quiet = v.paused && v.currentTime < 0.05;        // 아직 튼 적 없음 → 남은 소리도 없음
+      if (!quiet) {
+        v.pause();
+        try { v.currentTime = 0; } catch (e) {}
+        for (let i = 0; i < 30 && (v.seeking || v.currentTime > 0.05); i++) await wait(100);
+        await wait(500);
+      }
+      const ok = v.paused && !v.seeking && v.currentTime < 0.05;    // 그사이 사이트가 다시 틀었으면 예전처럼 0.4초 버림
+      this.jumpedTo = !ok;
+      this.settleUntil = ok ? 0 : performance.now() + 400;
     }
 
     seekPart(first) {
