@@ -57,7 +57,7 @@ def installed():
     return SERVER.exists() and MODEL.exists() and MODEL.stat().st_size == DOWNLOADS[2][1]
 
 
-def _download(url, dest, size, done_before, progress, cancel):
+def _download(url, dest, size, done_before, progress, cancel, total=TOTAL_BYTES, what="번역 모델"):
     """.part 에 받는다. 끊겼다가 다시 하면 받은 데까지 이어서 (Range)."""
     part = dest.with_name(dest.name + ".part")
     got = part.stat().st_size if part.exists() else 0
@@ -81,10 +81,10 @@ def _download(url, dest, size, done_before, progress, cancel):
                             f.write(buf)
                             got += len(buf)
                             if progress:
-                                p = (done_before + got) / TOTAL_BYTES
+                                p = (done_before + got) / total
                                 progress("translate", 0.0,
-                                         f"번역 모델 처음 받는 중… {p * 100:.0f}% "
-                                         f"({(done_before + got) / 1e9:.1f} / {TOTAL_BYTES / 1e9:.1f}GB, 한 번만)")
+                                         f"{what} 처음 받는 중… {p * 100:.0f}% "
+                                         f"({(done_before + got) / 1e9:.1f} / {total / 1e9:.1f}GB, 한 번만)")
             except (OSError, ValueError):
                 if attempt == 3:
                     raise
@@ -96,7 +96,7 @@ def _download(url, dest, size, done_before, progress, cancel):
             part.unlink(missing_ok=True)
             got = 0
     if got != size:
-        raise TranslateError("번역 모델을 다 받지 못했어요. 인터넷을 확인하고 다시 해 주세요 (받은 데까지는 남아 있어요).",
+        raise TranslateError(f"{what}을 다 받지 못했어요. 인터넷을 확인하고 다시 해 주세요 (받은 데까지는 남아 있어요).",
                              retry=True)
     os.replace(part, dest)
 
@@ -172,15 +172,16 @@ def _kill_with_us(proc):
 class _Server:
     """llama-server 하나."""
 
-    def __init__(self):
+    def __init__(self, model=MODEL, ctx=CTX_PER_SLOT * PARALLEL, parallel=PARALLEL):
+        self.model, self.ctx, self.parallel = model, ctx, parallel
         self.port = _free_port()
         self.proc = self.log = self.job = None
 
     def start(self):
         self.log = log = open(HOME / "server.log", "w", encoding="utf-8", errors="replace")
         self.proc = subprocess.Popen(
-            [str(SERVER), "-m", str(MODEL), "--host", "127.0.0.1", "--port", str(self.port),
-             "-c", str(CTX_PER_SLOT * PARALLEL), "-np", str(PARALLEL), "--jinja", "--no-webui", *EXTRA_ARGS],
+            [str(SERVER), "-m", str(self.model), "--host", "127.0.0.1", "--port", str(self.port),
+             "-c", str(self.ctx), "-np", str(self.parallel), "--jinja", "--no-webui", *EXTRA_ARGS],
             stdout=log, stderr=subprocess.STDOUT, cwd=str(LLAMA_DIR), creationflags=engine.CREATE_NO_WINDOW)
         self.job = _kill_with_us(self.proc)
         t0 = time.time()

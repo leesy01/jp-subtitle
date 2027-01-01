@@ -50,6 +50,7 @@ DATA_DIR = Path(os.environ.get("APPDATA", str(Path.home()))) / "JPSubtitle"
 CONFIG_PATH = DATA_DIR / "config.json"
 HISTORY_PATH = DATA_DIR / "history.json"
 JOBS_DIR = DATA_DIR / "jobs"
+POLISH_DIR = DATA_DIR / "polish"       # 다듬기에서 고친 줄의 전·후 (되돌리기용)
 ERROR_LOG = DATA_DIR / "errors.txt"
 
 DEFAULT_CONFIG = {
@@ -964,6 +965,9 @@ class App:
 
     def on_finished(self, _):
         self.busy = False
+        if getattr(self, "polishing", False):       # 취소해도 [되돌리기] 가 보이게
+            self.polishing = False
+            self.refresh_list()
         self.cancel = None
         self.go_btn.configure(text="자막 만들기")
         self.cancel_btn.configure(state="disabled")
@@ -1019,6 +1023,7 @@ class App:
                 if not h.get("partial") and h.get("translated"):
                     ctk.CTkButton(row, text="고치기", width=52, command=lambda it=h: self.open_editor(it),
                                   **bkw).pack(side="right", padx=(4, 0))
+                    self.polish_button(row, h, bkw)
                 if not h.get("partial") and h.get("missing"):     # 빠진 줄만 다시 번역
                     ctk.CTkButton(row, text="번역", width=48, fg_color=C["accent"], hover_color=C["accent_h"],
                                   height=30, font=f(11),
@@ -1040,6 +1045,7 @@ class App:
             if h.get("translated") and (JOBS_DIR / f"{h['id']}.json").exists():
                 ctk.CTkButton(row, text="고치기", width=52, command=lambda it=h: self.open_editor(it),
                               **bkw).pack(side="right", padx=(4, 0))
+                self.polish_button(row, h, bkw)
             if not h.get("translated"):
                 ctk.CTkButton(row, text="번역", width=48, fg_color=C["accent"], hover_color=C["accent_h"],
                               height=30, font=f(11),
@@ -1092,6 +1098,11 @@ class App:
                 os.remove(p)
             except OSError:
                 left += 1
+        if not left:
+            try:
+                (POLISH_DIR / f"{item['id']}.json").unlink(missing_ok=True)
+            except OSError:
+                pass
         if not left and not item.get("web"):
             try:
                 (JOBS_DIR / f"{item['id']}.json").unlink(missing_ok=True)
@@ -1141,6 +1152,109 @@ class App:
         else:
             self.set_progress_text(f"{d['left']}줄은 아직 번역이 안 됐어요. 잠시 뒤 [번역] 을 다시 눌러 주세요.", C["warn"])
 
+    # ---------- 대사 다듬기 (앞뒤 대사를 읽고 상황에 안 맞는 줄만 고침)
+    def read_subs(self, item):
+        """목록 한 줄의 자막 → (줄들, 저장 함수)."""
+        if not item.get("web"):
+            def save(lines):
+                save_lines(item["id"], lines)
+                engine.write_srt(item["srt_path"], lines, self.cfg["srt_mode"])
+            return read_lines(item["id"]), save
+        with open(item["path"], encoding="utf-8") as fh:
+            d = json.load(fh)
+
+        def save(lines):
+            d["lines"] = [{"s": l.start, "e": l.end, "ja": l.ja, "ko": l.ko} for l in lines]
+            engine.save_json_file(item["path"], d)
+        return [engine.Line(l["s"], l["e"], l["ja"], l.get("ko", "")) for l in d["lines"]], save
+
+    def polish_button(self, row, item, bkw):
+        done = (POLISH_DIR / f"{item['id']}.json").exists()
+        ctk.CTkButton(row, text="되돌리기" if done else "다듬기", width=60 if done else 52,
+                      command=lambda: self.undo_polish(item) if done else self.polish_item(item),
+                      **bkw).pack(side="right", padx=(4, 0))
+
+    def polish_ready(self):
+        """지금 해도 되면 True. 아니면 까닭을 진행 칸에 보여 준다."""
+        if self.busy:
+            return False
+        msg = ""
+        if getattr(self, "edit_win", None) and self.edit_win.exists():
+            msg = "고치기 창을 닫고 다시 눌러 주세요."
+        elif getattr(self, "web", None) and not self.web.is_idle():
+            msg = "크롬 자막을 만드는 중이에요. 끝난 뒤에 눌러 주세요."
+        if msg:
+            self.show_progress_card()
+            self.p_title.configure(text="대사 다듬기")
+            self.set_progress_text(msg, C["warn"])
+        return not msg
+
+    def polish_item(self, item):
+        if not self.polish_ready():
+            return
+        import polish
+        from tkinter import messagebox
+        if not polish.installed() and not messagebox.askokcancel(
+                "대사 다듬기", "처음 한 번만 다듬기 모델(6.4GB)을 받아요.\n"
+                "다듬는 동안 그래픽카드를 거의 다 쓰니 게임은 꺼 주세요.\n\n받을까요?", parent=self.root):
+            return
+        self.local_job = self.auto_job = False
+        self.polishing = True
+        self.run_worker(lambda cancel: self.work_polish(item, cancel), elide(item["title"], 46))
+
+    def work_polish(self, item, cancel):
+        import polish
+        lines, _ = self.read_subs(item)
+        changes, n = [], 0
+        try:
+            polish.run(lines, lambda p, msg: self.q.put(("polish", (p, msg))), cancel, changes)
+        finally:                        # 취소하거나 멈춰도 고친 데까지는 남긴다
+            if changes and (os.path.exists(item["path"]) if item.get("web") else (JOBS_DIR / f"{item['id']}.json").exists()):
+                now, save = self.read_subs(item)        # 그새 바뀌었을 수 있으니 다시 읽어서 고친 줄만 넣음
+                POLISH_DIR.mkdir(parents=True, exist_ok=True)
+                engine.save_json_file(POLISH_DIR / f"{item['id']}.json", changes)       # 되돌릴 기록부터
+                n = polish.apply(now, changes)
+                save(now)
+        self.q.put(("polished", n))
+
+    def undo_polish(self, item):
+        if not self.polish_ready():
+            return
+        import polish
+        path = POLISH_DIR / f"{item['id']}.json"
+        try:
+            lines, save = self.read_subs(item)
+            n = polish.apply(lines, load_json(path, []), undo=True)
+            save(lines)
+            path.unlink(missing_ok=True)
+        except (OSError, ValueError):
+            log_error("undo_polish")
+            n = -1
+        self.show_progress_card()
+        self.p_title.configure(text=elide(item["title"], 46))
+        if n < 0:
+            self.set_progress_text("✖ 되돌리지 못했어요. 잠시 뒤 다시 눌러 주세요.", C["bad"])
+        else:
+            self.set_progress_text(f"✔ 다듬기 전으로 되돌렸어요 ({n}줄)", C["ok"])
+        self.refresh_list()
+
+    def on_polish(self, data):
+        p, msg = data
+        self.bar.set(p)
+        el = int(time.time() - self.started_at)
+        if p <= 0:
+            self._eta = None            # 모델 받기·준비 시간은 남은 시간 계산에서 뺌
+            self.set_progress_text(f"{msg}  ·  {el}초")
+        else:
+            self.set_progress_text(f"다듬기 {int(p * 100)}%  ·  {el}초{self.eta_text(p)}"
+                                   + (f"\n「{elide(msg, 60)}」" if msg else ""))
+
+    def on_polished(self, n):
+        self.bar.set(1)
+        self.set_progress_text(f"✔ 상황에 안 맞던 {n}줄을 고쳤어요. 크롬 페이지는 새로 고침하면 바뀌어요.\n"
+                               "마음에 안 들면 목록에서 [되돌리기] 를 누르세요." if n
+                               else "✔ 다 읽어 봤는데 고칠 줄이 없었어요.", C["ok"])
+
     def open_glossary(self):
         import editor
         if getattr(self, "gloss_win", None) and self.gloss_win.exists():
@@ -1154,6 +1268,9 @@ class App:
     def open_editor(self, item):
         """자막 고치기: 고친 줄은 자막 파일에 바로 쓰고 번역 기억에 남긴다."""
         import editor
+        if self.busy and getattr(self, "polishing", False):     # 고치기 창이 다듬은 줄을 옛 번역으로 덮어쓰지 않게
+            self.set_progress_text("다듬기가 끝난 뒤에 고치기를 눌러 주세요.", C["warn"])
+            return
         if getattr(self, "edit_win", None) and self.edit_win.exists():
             self.edit_win.win.destroy()
         if item.get("web"):
